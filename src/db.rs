@@ -26,6 +26,17 @@ impl Db {
     pub fn conn(&self) -> &Connection {
         &self.conn
     }
+
+    /// Open a private in-memory database with the full schema applied. Used by
+    /// tests so they never read or write the developer's real data directory.
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(include_str!("../migrations/001_init.sql"))?;
+        ensure_workspace_columns(&conn)?;
+        Ok(Self { conn })
+    }
 }
 
 fn ensure_workspace_columns(conn: &Connection) -> Result<()> {

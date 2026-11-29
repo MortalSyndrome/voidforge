@@ -48,7 +48,7 @@ It is a workshop, not a simulator. There is no dashboard server, no embedded bro
 │ ACTIVITY                        │STATUS  success (exit 0) · 47s            │
 │   #12 build hello  success      │                                          │
 └─────────────────────────────────┴──────────────────────────────────────────┘
-: help   / filter   ? keys   q quit   Tab screens
+: command   / filter   Ctrl+K palette   ? help   q quit   Tab panels
 ```
 
 > [!IMPORTANT]
@@ -205,7 +205,7 @@ Remote operations ask for confirmation. Branches and remotes are validated befor
 
 ## A guided tour of the screens
 
-Press `1`–`0` to jump directly to a screen, or `Tab` / `Shift+Tab` to cycle.
+Press `1`–`0`, click the sidebar, or click a tab to switch screens. `Tab` / `Shift+Tab` moves focus between panels inside the current screen.
 
 | # | Screen | What you can do there |
 | --- | --- | --- |
@@ -222,8 +222,12 @@ Press `1`–`0` to jump directly to a screen, or `Tab` / `Shift+Tab` to cycle.
 
 A few details worth knowing:
 
-- The status bar always shows the current message and a short hint line.
-- `?` toggles the full in-app key/command help; `Esc` dismisses help, dialogs, or the current message.
+- The status bar always shows the current message and a short hint line. The header shows the focused panel.
+- `?` opens the full in-app key/command help; `Esc` dismisses help, dialogs, or the current message.
+- `Ctrl+K` opens a searchable command palette. Type to filter, use arrows or the wheel, then `Enter` or click to run a real command.
+- Mouse wheel scrolling follows the pointer; clicking a sidebar entry, list row, tab, panel, or button activates it. Overlays capture clicks while open.
+- Lists, previews, diffs, diagnostics, help, and logs keep their scroll position and wrap long lines instead of overflowing.
+- Live build output follows the tail with a visible `FOLLOW` / `PAUSED` state. Scrolling up pauses; `End` resumes.
 - Filter text is matched against both package names and descriptions.
 - Selecting a different package clears stale diagnostics, so findings always belong to the template you are looking at.
 - Untracked build trees (`masterdir`, `hostdir`, `.git`) are skipped when expanding git status, which keeps a large workspace responsive.
@@ -290,13 +294,15 @@ Invalid theme names and out-of-range job counts are rejected with a clear messag
 | Key | Action |
 | --- | --- |
 | `1`–`0` | Switch screen |
-| `Tab` / `Shift+Tab` | Next / previous screen |
-| `j`/`k` or arrow keys | Move selection |
-| `Home` / `End` | First / last item |
+| `Tab` / `Shift+Tab` | Next / previous panel in the current screen |
+| `j`/`k` or arrow keys | Move selection or scroll the focused panel |
+| `PageUp` / `PageDown` | Page through a list, text panel, or log |
+| `Home` / `End` | First / last item; `End` resumes log follow-tail |
 | `Enter` | Activate selected item or confirm a dialog |
-| `Esc` | Close help, dialog, command line, or message |
+| `Esc` | Close help, dialog, command line, palette, or message |
 | `q` | Quit; closes a confirmation dialog when one is open |
 | `Ctrl+C` | Quit safely from any mode |
+| `Ctrl+K` | Open the command palette |
 | `e` | Edit the selected template |
 | `v` | Validate the selected template |
 | `b` | Build the selected package with the selected phase |
@@ -304,7 +310,7 @@ Invalid theme names and out-of-range job counts are rejected with a clear messag
 | `r` | Refresh workspace data |
 | `:` | Open the command line |
 | `/` | Start a package filter |
-| `?` | Toggle help |
+| `?` | Open help |
 | `t` | Toggle theme on the Settings screen |
 
 ### Commands
@@ -454,8 +460,10 @@ src/
 ├── system.rs           Host/tool detection and metric sampling
 ├── template.rs         Static template validation
 ├── tui/
-│   ├── mod.rs          Terminal lifecycle and event loop
+│   ├── mod.rs          Terminal lifecycle, mouse capture, event loop
+│   ├── input.rs        Keyboard, mouse, palette, and button actions
 │   ├── render.rs       Ratatui rendering for every screen
+│   ├── state.rs        Focus, scrolling, logs, and mouse hit regions
 │   └── theme.rs        Dark and light palettes
 ├── utils/path.rs       Path expansion and workspace containment checks
 └── workspace.rs        Workspace registration and validation

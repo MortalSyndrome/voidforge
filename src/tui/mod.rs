@@ -1,4 +1,6 @@
+pub mod input;
 pub mod render;
+pub mod state;
 pub mod theme;
 
 use std::io::{self, Stdout};
@@ -17,14 +19,15 @@ use ratatui::Terminal;
 use sysinfo::{Disks, System};
 
 use crate::app::{self, App, KeyOutcome};
-use crate::events::{NoticeLevel, UiEvent};
+use crate::events::UiEvent;
 use crate::system;
+use crate::tui::state::UiState;
 
 type Backend = CrosstermBackend<Stdout>;
 
 /// Always put the terminal back the way we found it, even if the event loop
-/// returns early or a key handler panics. A TUI that leaves raw mode enabled
-/// after a crash is infuriating to recover from.
+/// returns early or a key handler panics. A TUI that leaves raw mode or mouse
+/// capture enabled after a crash is infuriating to recover from.
 struct TerminalGuard {
     armed: bool,
 }
@@ -41,8 +44,9 @@ impl TerminalGuard {
         self.armed = false;
         let mut stdout = io::stdout();
         let raw = disable_raw_mode();
+        let mouse = execute!(stdout, crossterm::event::DisableMouseCapture);
         let screen = execute!(stdout, LeaveAlternateScreen, Show);
-        raw.and(screen)
+        raw.and(mouse).and(screen)
     }
 }
 
@@ -56,14 +60,24 @@ pub fn run() -> io::Result<()> {
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+        let _ = execute!(
+            io::stdout(),
+            crossterm::event::DisableMouseCapture,
+            LeaveAlternateScreen,
+            Show
+        );
         previous_hook(info);
     }));
 
     enable_raw_mode()?;
     let mut guard = TerminalGuard::new();
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, Hide)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        Hide,
+        crossterm::event::EnableMouseCapture
+    )?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     let result = run_app(&mut terminal);
@@ -72,20 +86,25 @@ pub fn run() -> io::Result<()> {
 
 fn run_app(terminal: &mut Terminal<Backend>) -> io::Result<()> {
     let mut app = App::new().map_err(other)?;
+    let mut ui = UiState::new(app.screen);
     spawn_metrics(app.builds_manager.event_sender());
 
     while app.running {
-        terminal.draw(|frame| render::render(frame, &app))?;
+        terminal.draw(|frame| render::render(frame, &app, &mut ui))?;
 
         // Block until an event arrives (no busy-wait polling). This keeps CPU
         // usage near zero when the user is idle.
         if event::poll(Duration::from_millis(250))? {
             match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => match app.handle_key(key) {
-                    KeyOutcome::Continue => {}
-                    KeyOutcome::Edit(path) => edit_template(terminal, &mut app, &path)?,
-                },
-                Event::Key(_) => {}
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    match input::handle_key(&mut app, &mut ui, key) {
+                        KeyOutcome::Continue => {}
+                        KeyOutcome::Edit(path) => edit_template(terminal, &mut app, &path)?,
+                    }
+                }
+                Event::Mouse(mouse) => input::handle_mouse(&mut app, &mut ui, mouse),
+                // A resize is handled by Ratatui on the next draw; the UI state
+                // clamps its offsets against the new viewport while rendering.
                 Event::Resize(_, _) => {}
                 _ => {}
             }
@@ -123,19 +142,32 @@ fn edit_template(
 ) -> io::Result<()> {
     let editor = app.settings.editor.clone();
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, Show)?;
+    execute!(
+        terminal.backend_mut(),
+        crossterm::event::DisableMouseCapture,
+        LeaveAlternateScreen,
+        Show
+    )?;
 
     let result = app::open_editor(&editor, &path.to_path_buf());
 
     // Restore the TUI before doing anything else, including on editor errors.
     enable_raw_mode()?;
-    execute!(terminal.backend_mut(), EnterAlternateScreen, Hide)?;
+    execute!(
+        terminal.backend_mut(),
+        crossterm::event::EnableMouseCapture,
+        EnterAlternateScreen,
+        Hide
+    )?;
     if result.is_ok() {
         app.refresh_all();
     }
     match result {
-        Ok(()) => app.notify(NoticeLevel::Success, "editor closed; template reloaded"),
-        Err(error) => app.notify(NoticeLevel::Error, error.to_string()),
+        Ok(()) => app.notify(
+            crate::events::NoticeLevel::Success,
+            "editor closed; template reloaded",
+        ),
+        Err(error) => app.notify(crate::events::NoticeLevel::Error, error.to_string()),
     }
     Ok(())
 }

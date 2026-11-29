@@ -5,7 +5,6 @@ use std::sync::mpsc::{channel, Receiver};
 use std::thread;
 use std::time::SystemTime;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use sysinfo::{Disks, System};
 
 use crate::build::BuildManager;
@@ -125,6 +124,12 @@ pub struct App {
     pub build_index: usize,
     pub build_op_index: usize,
     pub build_logs: Vec<String>,
+    /// Incremented whenever `build_logs` is replaced or appended to. The UI
+    /// uses this to append wrapped rows incrementally instead of re-wrapping
+    /// the whole log on every frame.
+    pub build_log_revision: u64,
+    /// When the active build started, for the live elapsed-time indicator.
+    pub build_started: Option<std::time::Instant>,
     pub git: GitSnapshot,
     pub git_index: usize,
     pub outputs: Vec<OutputPackage>,
@@ -154,7 +159,12 @@ pub struct App {
 
 impl App {
     pub fn new() -> Result<Self> {
-        let database = Db::open()?;
+        Self::with_database(Db::open()?)
+    }
+
+    /// Build an application around an already-open database. Keeping this
+    /// separate makes the UI testable with an in-memory database.
+    pub fn with_database(database: Db) -> Result<Self> {
         let settings = Settings::load(database.conn())?;
         let host = system::detect_host();
         let mut sys = System::new_all();
@@ -183,6 +193,8 @@ impl App {
             build_index: 0,
             build_op_index: 0,
             build_logs: Vec::new(),
+            build_log_revision: 0,
+            build_started: None,
             git: GitSnapshot::default(),
             git_index: 0,
             outputs: Vec::new(),
@@ -413,7 +425,7 @@ impl App {
         self.git_index = self.git_index.min(self.git.changes.len().saturating_sub(1));
     }
 
-    fn switch_screen(&mut self, screen: Screen) {
+    pub fn switch_screen(&mut self, screen: Screen) {
         if matches!(
             screen,
             Screen::Packages
@@ -427,6 +439,191 @@ impl App {
         }
         self.screen = screen;
         self.refresh_selection();
+    }
+
+    pub fn move_screen(&mut self, delta: isize) {
+        let len = Screen::ALL.len() as isize;
+        let index = (self.screen as isize + delta).rem_euclid(len);
+        self.switch_screen(Screen::ALL[index as usize]);
+    }
+
+    pub fn select_screen(&mut self, screen: Screen) {
+        self.switch_screen(screen);
+    }
+
+    // ---- selection helpers -------------------------------------------------
+    // The input layer uses these instead of reaching into App fields, so the
+    // rules for "what changes when the selection changes" live in one place.
+
+    pub fn move_workspace(&mut self, delta: isize) {
+        let len = self.workspaces.len();
+        if len == 0 {
+            return;
+        }
+        let current = self.active_ws.unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, len as isize - 1) as usize;
+        self.select_workspace(next);
+    }
+
+    pub fn select_workspace(&mut self, index: usize) {
+        if self.workspaces.is_empty() {
+            self.active_ws = None;
+            return;
+        }
+        let index = index.min(self.workspaces.len() - 1);
+        if self.active_ws == Some(index) {
+            return;
+        }
+        self.active_ws = Some(index);
+        self.package_index = 0;
+        self.filtered_cache = None;
+        // Switching repository is the only case that needs a deep rescan.
+        self.rescan_workspace_data();
+        self.refresh_selection();
+        self.spawn_git_snapshot();
+    }
+
+    pub fn move_package(&mut self, delta: isize) {
+        let len = self.filtered_packages().len();
+        if len == 0 {
+            return;
+        }
+        let current = self.package_index as isize;
+        let next = (current + delta).clamp(0, len as isize - 1) as usize;
+        self.select_package(next);
+    }
+
+    pub fn select_package(&mut self, index: usize) {
+        let len = self.filtered_packages().len();
+        if len == 0 {
+            self.package_index = 0;
+        } else {
+            self.package_index = index.min(len - 1);
+        }
+        self.refresh_selection();
+    }
+
+    pub fn move_patch(&mut self, delta: isize) {
+        let len = self.patches.len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.patch_index as isize + delta).clamp(0, len as isize - 1) as usize;
+        self.patch_index = next;
+    }
+
+    pub fn select_patch(&mut self, index: usize) {
+        if self.patches.is_empty() {
+            self.patch_index = 0;
+        } else {
+            self.patch_index = index.min(self.patches.len() - 1);
+        }
+    }
+
+    pub fn move_op(&mut self, delta: isize) {
+        let len = BuildOp::all().len();
+        let next = (self.build_op_index as isize + delta).rem_euclid(len as isize) as usize;
+        self.build_op_index = next;
+    }
+
+    pub fn select_op(&mut self, index: usize) {
+        let len = BuildOp::all().len();
+        self.build_op_index = index % len;
+    }
+
+    pub fn move_build(&mut self, delta: isize) {
+        let len = self.builds.len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.build_index as isize + delta).clamp(0, len as isize - 1) as usize;
+        self.build_index = next;
+    }
+
+    pub fn select_build(&mut self, index: usize) {
+        if self.builds.is_empty() {
+            self.build_index = 0;
+        } else {
+            self.build_index = index.min(self.builds.len() - 1);
+        }
+    }
+
+    pub fn move_finding(&mut self, delta: isize) {
+        let len = self.findings.len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.diagnostic_index as isize + delta).clamp(0, len as isize - 1) as usize;
+        self.diagnostic_index = next;
+    }
+
+    pub fn select_finding(&mut self, index: usize) {
+        if self.findings.is_empty() {
+            self.diagnostic_index = 0;
+        } else {
+            self.diagnostic_index = index.min(self.findings.len() - 1);
+        }
+    }
+
+    pub fn move_git(&mut self, delta: isize) {
+        let len = self.git.changes.len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.git_index as isize + delta).clamp(0, len as isize - 1) as usize;
+        self.git_index = next;
+    }
+
+    pub fn select_git(&mut self, index: usize) {
+        if self.git.changes.is_empty() {
+            self.git_index = 0;
+        } else {
+            self.git_index = index.min(self.git.changes.len() - 1);
+        }
+    }
+
+    pub fn clear_build_logs(&mut self) {
+        self.build_logs.clear();
+        self.build_log_revision += 1;
+    }
+
+    pub fn load_build_log(&mut self, index: usize) -> Result<()> {
+        let build = self
+            .builds
+            .get(index)
+            .cloned()
+            .ok_or_else(|| invalid("build record not found"))?;
+        let path = build
+            .log_path
+            .ok_or_else(|| invalid("this build has no log"))?;
+        self.build_logs = std::fs::read_to_string(path)?
+            .lines()
+            .rev()
+            .take(5000)
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        self.build_log_revision += 1;
+        Ok(())
+    }
+
+    pub fn cancel_active_build(&mut self) -> Result<()> {
+        let id = self
+            .active_build_id
+            .ok_or_else(|| invalid("no active build"))?;
+        self.builds_manager.cancel(id)
+    }
+
+    pub fn toggle_theme(&mut self) -> Result<()> {
+        let next = match self.settings.theme {
+            ThemeName::Dark => ThemeName::Light,
+            ThemeName::Light => ThemeName::Dark,
+        };
+        self.settings.theme = next;
+        self.settings.save(self.database.conn())?;
+        Ok(())
     }
 
     pub fn notify(&mut self, level: NoticeLevel, message: impl Into<String>) {
@@ -474,6 +671,12 @@ impl App {
         Ok((ws, pkg, info))
     }
 
+    /// Path of the selected template, for the external editor.
+    pub fn selected_template_for_edit(&self) -> Result<PathBuf> {
+        let (_, pkg, _) = self.selected_template()?;
+        Ok(pkg.path.join("template"))
+    }
+
     pub fn handle_event(&mut self, event: UiEvent) {
         match event {
             UiEvent::Metrics(metrics) => {
@@ -486,8 +689,12 @@ impl App {
             UiEvent::BuildLog { build_id, line } => {
                 if self.active_build_id == Some(build_id) {
                     self.build_logs.push(line);
-                    if self.build_logs.len() > 600 {
-                        self.build_logs.drain(..self.build_logs.len() - 600);
+                    self.build_log_revision += 1;
+                    // Bound memory on very long builds. The full log is always
+                    // on disk; the in-memory tail is for live viewing.
+                    if self.build_logs.len() > 5000 {
+                        let excess = self.build_logs.len() - 5000;
+                        self.build_logs.drain(..excess);
                     }
                 }
             }
@@ -507,6 +714,7 @@ impl App {
                 );
                 if self.active_build_id == Some(build_id) {
                     self.active_build_id = None;
+                    self.build_started = None;
                 }
                 self.builds = db::builds(self.database.conn(), 100).unwrap_or_default();
                 if status == "failed" {
@@ -569,6 +777,7 @@ impl App {
                 }
             };
         self.active_build_id = Some(id);
+        self.build_started = Some(std::time::Instant::now());
         self.build_logs = vec![format!(
             "Started {} {} with -j{} — log: {}",
             op.as_str(),
@@ -576,6 +785,7 @@ impl App {
             self.settings.jobs,
             path.display()
         )];
+        self.build_log_revision += 1;
         self.screen = Screen::BuildCenter;
         self.notify(
             NoticeLevel::Info,
@@ -584,7 +794,7 @@ impl App {
         Ok(())
     }
 
-    fn apply_action(&mut self, action: Action) -> Result<String> {
+    pub(crate) fn apply_action(&mut self, action: Action) -> Result<String> {
         match action {
             Action::RemoveWorkspace(id) => {
                 workspace::remove(self.database.conn(), id)?;
@@ -1057,6 +1267,7 @@ impl App {
                     .into_iter()
                     .rev()
                     .collect();
+                self.build_log_revision += 1;
                 self.screen = Screen::BuildCenter;
                 Ok(format!("loaded {} log lines", self.build_logs.len()))
             }
@@ -1192,18 +1403,11 @@ impl App {
                 Ok("git status loading in background...".into())
             }
             Some("diff") => {
-                // Run diff in background to avoid blocking on huge repos.
-                let ws = self.workspace_mut()?;
-                let tx = self.builds_manager.event_sender();
-                thread::spawn(move || {
-                    let diff = git::diff(&ws.path, None).unwrap_or_default();
-                    let _ = tx.send(UiEvent::Notice {
-                        level: NoticeLevel::Info,
-                        message: format!("diff: {} bytes", diff.len()),
-                    });
-                });
+                // The snapshot includes the working-tree diff. Loading it in
+                // the background keeps huge repositories from freezing the UI.
+                self.spawn_git_snapshot();
                 self.screen = Screen::Git;
-                Ok("git diff loading...".into())
+                Ok("git diff loading in background...".into())
             }
             Some("stage") => {
                 let path = tokens
@@ -1328,253 +1532,16 @@ impl App {
         }
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) -> KeyOutcome {
-        if self.confirm.is_some() {
-            let ctrl_c =
-                key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
-            match key.code {
-                KeyCode::Enter => {
-                    let confirm = self.confirm.take().unwrap();
-                    match self.apply_action(confirm.action) {
-                        Ok(message) => {
-                            if !message.is_empty() {
-                                self.notify(NoticeLevel::Success, message);
-                            }
-                        }
-                        Err(error) => self.notify(NoticeLevel::Error, error.to_string()),
-                    }
-                }
-                KeyCode::Esc | KeyCode::Char('q') => self.confirm = None,
-                _ => {}
-            }
-            if ctrl_c {
-                self.confirm = None;
-                self.request_quit();
-            }
-            return KeyOutcome::Continue;
-        }
-
-        if self.command_mode {
-            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                self.command_mode = false;
-                self.command.clear();
-                self.request_quit();
-                return KeyOutcome::Continue;
-            }
-            match key.code {
-                KeyCode::Char(c) => self.command.push(c),
-                KeyCode::Backspace => {
-                    self.command.pop();
-                }
-                KeyCode::Enter => {
-                    let command = self.command.clone();
-                    self.command_mode = false;
-                    self.command.clear();
-                    match self.execute_command(&command) {
-                        Ok(message) if !message.is_empty() => {
-                            self.notify(NoticeLevel::Info, message)
-                        }
-                        Ok(_) => {}
-                        Err(error) => self.notify(NoticeLevel::Error, error.to_string()),
-                    }
-                }
-                KeyCode::Esc => {
-                    self.command_mode = false;
-                    self.command.clear();
-                }
-                _ => {}
-            }
-            return KeyOutcome::Continue;
-        }
-
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            if key.code == KeyCode::Char('c') {
-                self.request_quit();
-            }
-            return KeyOutcome::Continue;
-        }
-
-        match key.code {
-            KeyCode::Tab => {
-                let index = self.screen as usize;
-                let next = Screen::ALL[(index + 1) % Screen::ALL.len()];
-                self.switch_screen(next);
-            }
-            KeyCode::BackTab => {
-                let index = self.screen as usize;
-                let next = Screen::ALL[(index + Screen::ALL.len() - 1) % Screen::ALL.len()];
-                self.switch_screen(next);
-            }
-            KeyCode::Char('1') => self.switch_screen(Screen::Dashboard),
-            KeyCode::Char('2') => self.switch_screen(Screen::Workspaces),
-            KeyCode::Char('3') => self.switch_screen(Screen::Packages),
-            KeyCode::Char('4') => self.switch_screen(Screen::Template),
-            KeyCode::Char('5') => self.switch_screen(Screen::Dependencies),
-            KeyCode::Char('6') => self.switch_screen(Screen::Patches),
-            KeyCode::Char('7') => self.switch_screen(Screen::BuildCenter),
-            KeyCode::Char('8') => self.switch_screen(Screen::Diagnostics),
-            KeyCode::Char('9') => self.switch_screen(Screen::Git),
-            KeyCode::Char('0') => self.switch_screen(Screen::Settings),
-            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
-            KeyCode::Home => self.move_selection(isize::MIN / 4),
-            KeyCode::End => self.move_selection(isize::MAX / 4),
-            KeyCode::Enter => self.activate(),
-            KeyCode::Char(':') => {
-                self.command_mode = true;
-                self.command = ":".into();
-            }
-            KeyCode::Char('/') => {
-                self.command_mode = true;
-                self.command = ":filter ".into();
-            }
-            KeyCode::Char('?') => self.help = !self.help,
-            KeyCode::Esc => {
-                self.help = false;
-                self.message = None;
-            }
-            KeyCode::Char('r') => {
-                self.refresh_all();
-                self.notify(NoticeLevel::Info, "workspace data refreshed");
-            }
-            KeyCode::Char('e') => {
-                if self.screen == Screen::Template || self.screen == Screen::Packages {
-                    self.ensure_workspace_data();
-                    match self.selected_template() {
-                        Ok((_, pkg, _)) => {
-                            let path = pkg.path.join("template");
-                            return KeyOutcome::Edit(path);
-                        }
-                        Err(error) => self.notify(NoticeLevel::Error, error.to_string()),
-                    }
-                }
-            }
-            KeyCode::Char('v') => match self.execute_command("template validate") {
-                Ok(result) => self.notify(NoticeLevel::Info, result),
-                Err(error) => self.notify(NoticeLevel::Error, error.to_string()),
-            },
-            KeyCode::Char('b') => {
-                self.ensure_workspace_data();
-                let name = self.selected_package().map(|item| item.name);
-                if let Some(name) = name {
-                    let op = self.selected_op();
-                    match self.start_build(&name, op) {
-                        Ok(()) => {}
-                        Err(error) => self.notify(NoticeLevel::Error, error.to_string()),
-                    }
-                } else {
-                    self.notify(
-                        NoticeLevel::Warning,
-                        "no package selected; open the Packages screen first",
-                    );
-                }
-            }
-            KeyCode::Char('x') => {
-                if let Some(id) = self.active_build_id {
-                    match self.builds_manager.cancel(id) {
-                        Ok(()) => self.notify(NoticeLevel::Warning, "build termination requested"),
-                        Err(error) => self.notify(NoticeLevel::Error, error.to_string()),
-                    }
-                }
-            }
-            KeyCode::Char('t') => {
-                if self.screen == Screen::Settings {
-                    let next = match self.settings.theme {
-                        ThemeName::Dark => ThemeName::Light,
-                        ThemeName::Light => ThemeName::Dark,
-                    };
-                    self.settings.theme = next;
-                    let _ = self.settings.save(self.database.conn());
-                }
-            }
-            KeyCode::Char('q') => self.request_quit(),
-            _ => {}
-        }
-        KeyOutcome::Continue
+    /// Test-only constructor backed by an in-memory database. It never touches
+    /// the user's XDG data directory.
+    #[cfg(test)]
+    pub fn test_new() -> Self {
+        Self::with_database(Db::open_in_memory().expect("in-memory database")).expect("test app")
     }
 
-    fn move_selection(&mut self, delta: isize) {
-        let len = match self.screen {
-            Screen::Workspaces => self.workspaces.len(),
-            Screen::Packages => self.filtered_packages().len(),
-            Screen::Patches => self.patches.len(),
-            Screen::BuildCenter => BuildOp::all().len(),
-            Screen::Diagnostics => self.findings.len(),
-            Screen::Git => self.git.changes.len(),
-            _ => 0,
-        };
-        if len == 0 {
-            return;
-        }
-        let current = match self.screen {
-            Screen::Workspaces => self.active_ws.unwrap_or(0),
-            Screen::Packages => self.package_index,
-            Screen::Patches => self.patch_index,
-            Screen::BuildCenter => self.build_op_index,
-            Screen::Diagnostics => self.diagnostic_index,
-            Screen::Git => self.git_index,
-            _ => 0,
-        } as isize;
-        let next = (current + delta).clamp(0, len as isize - 1) as usize;
-        if next == current as usize {
-            return;
-        }
-        match self.screen {
-            Screen::Workspaces => {
-                self.active_ws = Some(next);
-                self.package_index = 0;
-                self.filtered_cache = None;
-                // Switching repository is the only case that needs a deep
-                // rescan of templates, git state and built packages.
-                self.rescan_workspace_data();
-                self.refresh_selection();
-                self.spawn_git_snapshot();
-            }
-            Screen::Packages => {
-                self.package_index = next;
-                self.refresh_selection();
-            }
-            Screen::Patches => self.patch_index = next,
-            Screen::BuildCenter => self.build_op_index = next,
-            Screen::Diagnostics => self.diagnostic_index = next,
-            Screen::Git => self.git_index = next,
-            _ => {}
-        }
-    }
-
-    fn activate(&mut self) {
-        if matches!(self.screen, Screen::BuildCenter) {
-            self.ensure_workspace_data();
-        }
-        match self.screen {
-            Screen::Packages => self.switch_screen(Screen::Template),
-            Screen::BuildCenter => {
-                let op = self.selected_op();
-                if let Some(name) = self.selected_package().map(|item| item.name) {
-                    if op == BuildOp::Clean {
-                        self.confirm(
-                            "Clean package build directory?",
-                            format!("xbps-src clean {name} removes build artifacts."),
-                            Action::CleanBuild(name),
-                        );
-                    } else if let Err(error) = self.start_build(&name, op) {
-                        self.notify(NoticeLevel::Error, error.to_string());
-                    }
-                }
-            }
-            Screen::Diagnostics => {
-                if let Some(finding) = self.findings.get(self.diagnostic_index) {
-                    self.notify(
-                        NoticeLevel::Info,
-                        finding
-                            .evidence
-                            .clone()
-                            .unwrap_or_else(|| finding.detail.clone()),
-                    );
-                }
-            }
-            _ => {}
-        }
+    #[cfg(test)]
+    pub fn switch_screen_for_test(&mut self, screen: Screen) {
+        self.screen = screen;
     }
 }
 

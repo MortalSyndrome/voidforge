@@ -1,3 +1,18 @@
+//! Ratatui rendering.
+//!
+//! Every screen is composed from a small set of reusable pieces:
+//!
+//! * [`panel`] draws a consistent bordered surface and highlights focus.
+//! * [`render_list_panel`] renders a stateful, scrollable list and records
+//!   mouse hit regions for the panel and each visible row.
+//! * [`render_text_panel`] renders a wrapping-aware, persistently scrolled
+//!   text surface.
+//! * [`render_build_log`] renders the live log with follow-tail state.
+//! * [`render_button`] renders a clickable one-row action.
+//!
+//! The renderer never mutates application data; it only reads `App` and updates
+//! the transient [`UiState`] (scroll offsets, list offsets and hit regions).
+
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -7,52 +22,94 @@ use ratatui::Frame;
 use crate::app::{App, Screen};
 use crate::events::NoticeLevel;
 use crate::models::{BuildOp, Severity};
+use crate::tui::input::{palette_matches, PALETTE_COMMANDS};
+use crate::tui::state::{
+    ButtonId, HitId, ListSlot, Lists, LogKind, PanelId, ScrollState, TextStates, UiState,
+};
 use crate::tui::theme::Theme;
 
-pub fn render(frame: &mut Frame, app: &App) {
+pub fn render(frame: &mut Frame, app: &App, ui: &mut UiState) {
+    let area = frame.area();
+    ui.width = area.width;
+    ui.height = area.height;
+    ui.on_screen_change(app.screen);
+    ui.mouse.clear();
+
     let theme = Theme::new(app.settings.theme);
     frame.render_widget(
         Block::default().style(Style::default().bg(theme.bg).fg(theme.text)),
-        frame.area(),
+        area,
     );
 
+    let compact = area.width < 100 || area.height < 24;
+    let header_height = if area.height >= 6 { 1 } else { 0 };
+    let footer_height = if area.height >= 14 {
+        3
+    } else if area.height >= 8 {
+        2
+    } else {
+        1
+    };
     let chunks = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Min(0),
-        Constraint::Length(3),
+        Constraint::Length(header_height),
+        Constraint::Min(1),
+        Constraint::Length(footer_height),
     ])
-    .split(frame.area());
-    render_header(frame, chunks[0], app, theme);
-    let body = Layout::horizontal([Constraint::Length(23), Constraint::Min(0)]).split(chunks[1]);
-    render_sidebar(frame, body[0], app, theme);
-    render_screen(frame, body[1], app, theme);
-    render_footer(frame, chunks[2], app, theme);
+    .split(area);
 
+    if header_height > 0 {
+        render_header(frame, chunks[0], app, ui, theme);
+    }
+    let sidebar_width = if area.width < 60 {
+        14
+    } else if compact {
+        18
+    } else {
+        23
+    };
+    let body = Layout::horizontal([Constraint::Length(sidebar_width), Constraint::Min(1)])
+        .split(chunks[1]);
+    render_sidebar(frame, body[0], app, ui, theme);
+    render_screen(frame, body[1], app, ui, theme);
+    render_footer(frame, chunks[2], app, ui, theme);
+
+    // Overlays own the mouse while they are visible. Clearing the base
+    // screen's hit regions prevents clicks from falling through to controls
+    // hidden behind the popup.
     if app.help {
-        render_help(frame, frame.area(), theme);
+        ui.mouse.clear();
+        render_help(frame, area, app, ui, theme);
     }
     if let Some(confirm) = &app.confirm {
-        render_confirm(frame, frame.area(), confirm, theme);
+        ui.mouse.clear();
+        render_confirm(frame, area, confirm, theme);
+    }
+    if ui.palette.open {
+        ui.mouse.clear();
+        render_palette(frame, area, app, ui, theme);
     }
 }
 
-fn render_header(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+fn render_header(frame: &mut Frame, area: Rect, app: &App, ui: &UiState, theme: Theme) {
     let workspace = app
         .active_workspace()
-        .map(|item| truncate(&item.name, 24))
+        .map(|item| truncate(&item.name, 20))
         .unwrap_or_else(|| "no workspace".into());
-    let build = app
-        .active_build_id
-        .map(|id| format!("build #{id}"))
-        .unwrap_or_else(|| "idle".into());
+    let build = match (app.active_build_id, app.build_started) {
+        (Some(id), Some(start)) => format!("build #{id} {}s", start.elapsed().as_secs()),
+        (Some(id), None) => format!("build #{id}"),
+        _ => "idle".into(),
+    };
+    let focus = ui.focus.focused();
     let title = format!(
-        " VoidForge — {} — {} — {} ",
+        " VoidForge  ·  {}  ·  {}  ·  {}  ·  focus: {} ",
         app.screen.label(),
         workspace,
-        build
+        build,
+        focus.label()
     );
     let widget = Paragraph::new(Line::from(Span::styled(
-        title,
+        truncate(&title, area.width.saturating_sub(1) as usize),
         Style::default()
             .fg(theme.primary)
             .add_modifier(Modifier::BOLD),
@@ -61,39 +118,55 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     frame.render_widget(widget, area);
 }
 
-fn render_sidebar(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
-    let mut items = Vec::new();
-    for (index, screen) in Screen::ALL.iter().enumerate() {
-        let key = if index == 9 {
-            "0"
-        } else {
-            &(index + 1).to_string()
-        };
-        let selected = *screen == app.screen;
-        let style = if selected {
-            Style::default()
-                .bg(theme.surface_alt)
-                .fg(theme.primary)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme.muted)
-        };
-        items.push(ListItem::new(Line::from(vec![
-            Span::styled(format!(" {key} "), Style::default().fg(theme.accent)),
-            Span::styled(screen.label(), style),
-        ])));
+fn render_sidebar(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
+    let focused = ui.focus.is_focused(PanelId::Sidebar);
+    let block = panel(" Screens ", theme, focused);
+    let inner = block.inner(area);
+    let items: Vec<ListItem> = Screen::ALL
+        .iter()
+        .enumerate()
+        .map(|(index, screen)| {
+            let key = if index == 9 {
+                "0"
+            } else {
+                &(index + 1).to_string()
+            };
+            let selected = *screen == app.screen;
+            let style = if selected {
+                Style::default()
+                    .bg(theme.selection)
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.muted)
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!(" {key} "), Style::default().fg(theme.accent)),
+                Span::styled(screen.label(), style),
+            ]))
+        })
+        .collect();
+    let offset = {
+        let slot = &mut ui.lists.sidebar;
+        slot.viewport = inner.height as usize;
+        slot.select(app.screen as usize, Screen::ALL.len());
+        slot.state.offset()
+    };
+    let widget = List::new(items)
+        .block(block)
+        .highlight_style(Style::default().bg(theme.selection).fg(theme.primary));
+    frame.render_stateful_widget(widget, area, &mut ui.lists.sidebar.state);
+    ui.mouse.push(inner, HitId::Panel(PanelId::Sidebar));
+    for index in offset..(offset + inner.height as usize).min(Screen::ALL.len()) {
+        let y = inner.y + (index - offset) as u16;
+        ui.mouse.push(
+            Rect::new(inner.x, y, inner.width, 1),
+            HitId::Screen(Screen::ALL[index]),
+        );
     }
-    let widget = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" VoidForge ")
-            .style(Style::default().bg(theme.surface).fg(theme.text))
-            .border_style(Style::default().fg(theme.border)),
-    );
-    frame.render_widget(widget, area);
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+fn render_footer(frame: &mut Frame, area: Rect, app: &App, ui: &UiState, theme: Theme) {
     let (color, message) = match &app.message {
         Some((NoticeLevel::Error, text)) => (theme.error, text.clone()),
         Some((NoticeLevel::Warning, text)) => (theme.warning, text.clone()),
@@ -102,15 +175,32 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         None => (theme.muted, "Ready".into()),
     };
     let input = if app.command_mode {
-        format!("{}_", app.command)
+        let byte = ui.command_cursor_byte(&app.command);
+        let (before, after) = app.command.split_at(byte);
+        format!(":{before}█{after}")
+    } else if ui.palette.open {
+        "command palette open — type to filter, Enter to run, Esc to close".into()
     } else {
-        ": help   / filter   ? keys   q quit   Tab screens".into()
+        "Tab focus · Shift+Tab back · Ctrl+K commands · ? help · q quit · mouse: wheel/click".into()
     };
-    let widget = Paragraph::new(Text::from(vec![
-        Line::from(Span::styled(message, Style::default().fg(color))),
-        Line::from(Span::styled(input, Style::default().fg(theme.muted))),
-    ]))
-    .block(
+    let lines = if area.height >= 2 {
+        vec![
+            Line::from(Span::styled(
+                truncate(&message, area.width.saturating_sub(1) as usize),
+                Style::default().fg(color),
+            )),
+            Line::from(Span::styled(
+                truncate(&input, area.width.saturating_sub(1) as usize),
+                Style::default().fg(theme.muted),
+            )),
+        ]
+    } else {
+        vec![Line::from(Span::styled(
+            truncate(&message, area.width.saturating_sub(1) as usize),
+            Style::default().fg(color),
+        ))]
+    };
+    let widget = Paragraph::new(Text::from(lines)).block(
         Block::default()
             .borders(Borders::TOP)
             .style(Style::default().bg(theme.surface))
@@ -119,75 +209,95 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     frame.render_widget(widget, area);
 }
 
-fn render_screen(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+fn render_screen(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
     match app.screen {
-        Screen::Dashboard => render_dashboard(frame, area, app, theme),
-        Screen::Workspaces => render_workspaces(frame, area, app, theme),
-        Screen::Packages => render_packages(frame, area, app, theme),
-        Screen::Template => render_template(frame, area, app, theme),
-        Screen::Dependencies => render_dependencies(frame, area, app, theme),
-        Screen::Patches => render_patches(frame, area, app, theme),
-        Screen::BuildCenter => render_build_center(frame, area, app, theme),
-        Screen::Diagnostics => render_diagnostics(frame, area, app, theme),
-        Screen::Git => render_git(frame, area, app, theme),
-        Screen::Settings => render_settings(frame, area, app, theme),
+        Screen::Dashboard => render_dashboard(frame, area, app, ui, theme),
+        Screen::Workspaces => render_workspaces(frame, area, app, ui, theme),
+        Screen::Packages => render_packages(frame, area, app, ui, theme),
+        Screen::Template => render_template(frame, area, app, ui, theme),
+        Screen::Dependencies => render_dependencies(frame, area, app, ui, theme),
+        Screen::Patches => render_patches(frame, area, app, ui, theme),
+        Screen::BuildCenter => render_build_center(frame, area, app, ui, theme),
+        Screen::Diagnostics => render_diagnostics(frame, area, app, ui, theme),
+        Screen::Git => render_git(frame, area, app, ui, theme),
+        Screen::Settings => render_settings(frame, area, app, ui, theme),
     }
 }
 
-fn render_dashboard(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
-    let chunks = Layout::vertical([Constraint::Length(11), Constraint::Min(0)]).split(area);
-    let cards = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(chunks[0]);
+// ---- Dashboard -----------------------------------------------------------
 
-    let host_lines = vec![
-        row("OS", app.host.os_pretty.clone(), theme),
-        row("Kernel", app.host.kernel.clone(), theme),
-        row(
-            "Arch / libc",
-            format!("{} / {}", app.host.arch, app.host.libc),
-            theme,
-        ),
-        row(
-            "Support",
-            if app.host.supported {
-                "Void Linux native".into()
-            } else {
-                app.host.reason.clone().unwrap_or_else(|| "unknown".into())
-            },
-            theme,
-        ),
-        row(
-            "Workspace",
-            app.active_workspace()
-                .map(|item| item.path.display().to_string())
-                .unwrap_or_else(|| "none".into()),
-            theme,
-        ),
-    ];
-    frame.render_widget(
-        Paragraph::new(Text::from(host_lines)).block(panel(" Host ", theme)),
-        cards[0],
-    );
+fn render_dashboard(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
+    let narrow = area.width < 70;
+    let chunks = if narrow {
+        Layout::vertical([Constraint::Percentage(45), Constraint::Min(1)]).split(area)
+    } else {
+        Layout::vertical([Constraint::Length(11), Constraint::Min(1)]).split(area)
+    };
 
+    if narrow {
+        render_text_panel(
+            frame,
+            chunks[0],
+            ui,
+            PanelId::DashboardHost,
+            " Host ",
+            &host_text(app),
+            theme,
+        );
+        let lower = Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(chunks[1]);
+        render_metrics(frame, lower[0], app, ui, theme);
+        render_dashboard_lists(frame, lower[1], app, ui, theme, true);
+    } else {
+        let cards = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(chunks[0]);
+        render_text_panel(
+            frame,
+            cards[0],
+            ui,
+            PanelId::DashboardHost,
+            " Host ",
+            &host_text(app),
+            theme,
+        );
+        render_metrics(frame, cards[1], app, ui, theme);
+        render_dashboard_lists(frame, chunks[1], app, ui, theme, false);
+    }
+}
+
+fn host_text(app: &App) -> String {
+    let support = if app.host.supported {
+        "Void Linux native".to_string()
+    } else {
+        app.host.reason.clone().unwrap_or_else(|| "unknown".into())
+    };
+    let workspace = app
+        .active_workspace()
+        .map(|item| item.path.display().to_string())
+        .unwrap_or_else(|| "none".into());
+    format!(
+        "OS              {}\nKernel          {}\nArch / libc     {} / {}\nSupport         {}\nWorkspace       {}",
+        app.host.os_pretty,
+        app.host.kernel,
+        app.host.arch,
+        app.host.libc,
+        support,
+        workspace
+    )
+}
+
+fn render_metrics(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
     let memory = ratio_u64(app.metrics.memory_used, app.metrics.memory_total);
     let swap = ratio_u64(app.metrics.swap_used, app.metrics.swap_total);
-    let metrics = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Length(3),
-        Constraint::Length(3),
-    ])
-    .split(cards[1]);
-    frame.render_widget(
+    let focused = ui.focus.is_focused(PanelId::DashboardMetrics);
+    let gauges = [
         Gauge::default()
-            .block(panel(" CPU ", theme))
+            .block(panel(" CPU ", theme, focused))
             .gauge_style(Style::default().fg(theme.primary).bg(theme.surface_alt))
             .ratio(app.metrics.cpu_percent.clamp(0.0, 100.0) as f64 / 100.0)
             .label(format!("{:.1}%", app.metrics.cpu_percent)),
-        metrics[0],
-    );
-    frame.render_widget(
         Gauge::default()
-            .block(panel(" Memory ", theme))
+            .block(panel(" Memory ", theme, focused))
             .gauge_style(Style::default().fg(theme.accent).bg(theme.surface_alt))
             .ratio(memory)
             .label(format!(
@@ -195,11 +305,8 @@ fn render_dashboard(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
                 human_bytes(app.metrics.memory_used),
                 human_bytes(app.metrics.memory_total)
             )),
-        metrics[1],
-    );
-    frame.render_widget(
         Gauge::default()
-            .block(panel(" Swap ", theme))
+            .block(panel(" Swap ", theme, focused))
             .gauge_style(Style::default().fg(theme.warning).bg(theme.surface_alt))
             .ratio(swap)
             .label(format!(
@@ -207,43 +314,63 @@ fn render_dashboard(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
                 human_bytes(app.metrics.swap_used),
                 human_bytes(app.metrics.swap_total)
             )),
-        metrics[2],
-    );
-
-    let lower = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(chunks[1]);
-    let mut tools = Vec::new();
-    for tool in &app.tools {
-        let mark = if tool.found { "ok" } else { "--" };
-        let version = tool.version.clone().unwrap_or_default();
-        tools.push(ListItem::new(Line::from(Span::styled(
-            format!(" {mark} {:<16} {}", tool.name, truncate(&version, 34)),
-            Style::default().fg(if tool.found {
-                theme.success
-            } else {
-                theme.muted
-            }),
-        ))));
+    ];
+    let rows = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Length(3),
+    ])
+    .split(area);
+    for (gauge, row) in gauges.into_iter().zip(rows.iter()) {
+        frame.render_widget(gauge, *row);
     }
-    frame.render_widget(
-        List::new(tools).block(panel(" Toolchain ", theme)),
-        lower[0],
-    );
+    // The gauges share one focus target; the mouse only needs the panel
+    // rectangle so clicking anywhere in the resource card focuses it.
+    ui.mouse.push(area, HitId::Panel(PanelId::DashboardMetrics));
+}
 
-    let mut activity = Vec::new();
-    for build in app.builds.iter().take(20) {
-        activity.push(ListItem::new(Line::from(Span::styled(
-            format!(
-                "#{} {:<16} {:<10} {:<10} {}",
-                build.id,
-                truncate(&build.package, 16),
-                build.operation,
-                build.status,
-                build.started_at
-            ),
-            Style::default().fg(status_color(&build.status, theme)),
-        ))));
-    }
+fn render_dashboard_lists(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    ui: &mut UiState,
+    theme: Theme,
+    vertical: bool,
+) {
+    let tools: Vec<ListItem> = app
+        .tools
+        .iter()
+        .map(|tool| {
+            let mark = if tool.found { "ok" } else { "--" };
+            let version = tool.version.clone().unwrap_or_default();
+            ListItem::new(Line::from(Span::styled(
+                format!(" {mark} {:<16} {}", tool.name, truncate(&version, 30)),
+                Style::default().fg(if tool.found {
+                    theme.success
+                } else {
+                    theme.muted
+                }),
+            )))
+        })
+        .collect();
+    let mut activity: Vec<ListItem> = app
+        .builds
+        .iter()
+        .take(20)
+        .map(|build| {
+            ListItem::new(Line::from(Span::styled(
+                format!(
+                    "#{} {:<16} {:<10} {:<10} {}",
+                    build.id,
+                    truncate(&build.package, 16),
+                    build.operation,
+                    build.status,
+                    build.started_at
+                ),
+                Style::default().fg(status_color(&build.status, theme)),
+            )))
+        })
+        .collect();
     if activity.is_empty() {
         let msg = if app.git_loading {
             " Loading git status in background..."
@@ -255,27 +382,77 @@ fn render_dashboard(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             Style::default().fg(theme.muted),
         ))));
     }
-    frame.render_widget(
-        List::new(activity).block(panel(" Recent Activity ", theme)),
-        lower[1],
-    );
+
+    if vertical {
+        let rows =
+            Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).split(area);
+        render_list_panel(
+            frame,
+            rows[0],
+            ui,
+            PanelId::DashboardTools,
+            " Toolchain ",
+            ListContent {
+                items: tools,
+                selected: None,
+            },
+            theme,
+        );
+        render_list_panel(
+            frame,
+            rows[1],
+            ui,
+            PanelId::DashboardActivity,
+            " Recent Activity ",
+            ListContent {
+                items: activity,
+                selected: None,
+            },
+            theme,
+        );
+    } else {
+        let cols = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(area);
+        render_list_panel(
+            frame,
+            cols[0],
+            ui,
+            PanelId::DashboardTools,
+            " Toolchain ",
+            ListContent {
+                items: tools,
+                selected: None,
+            },
+            theme,
+        );
+        render_list_panel(
+            frame,
+            cols[1],
+            ui,
+            PanelId::DashboardActivity,
+            " Recent Activity ",
+            ListContent {
+                items: activity,
+                selected: None,
+            },
+            theme,
+        );
+    }
 }
 
-fn render_workspaces(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
-    let chunks = Layout::horizontal([Constraint::Percentage(45), Constraint::Min(0)]).split(area);
+// ---- Workspaces ----------------------------------------------------------
+
+fn render_workspaces(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
+    let narrow = area.width < 55;
+    let chunks = if narrow {
+        Layout::vertical([Constraint::Percentage(45), Constraint::Min(1)]).split(area)
+    } else {
+        Layout::horizontal([Constraint::Percentage(45), Constraint::Min(1)]).split(area)
+    };
     let items: Vec<ListItem> = app
         .workspaces
         .iter()
-        .enumerate()
-        .map(|(index, item)| {
-            let selected = Some(index) == app.active_ws;
-            let style = if selected {
-                Style::default()
-                    .fg(theme.primary)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.text)
-            };
+        .map(|item| {
             ListItem::new(Line::from(Span::styled(
                 format!(
                     " {} {} [{}] {}",
@@ -284,57 +461,59 @@ fn render_workspaces(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
                     item.branch,
                     item.path.display()
                 ),
-                style,
+                Style::default().fg(theme.text),
             )))
         })
         .collect();
-    frame.render_widget(
-        List::new(items).block(panel(" Registered void-packages ", theme)),
+    render_list_panel(
+        frame,
         chunks[0],
+        ui,
+        PanelId::WorkspaceList,
+        " Registered void-packages ",
+        ListContent {
+            items,
+            selected: app.active_ws,
+        },
+        theme,
     );
 
     let detail = match app.active_workspace() {
-        Some(ws) => vec![
-            row("Name", ws.name.clone(), theme),
-            row("Path", ws.path.display().to_string(), theme),
-            row("Branch", ws.branch.clone(), theme),
-            row("Remotes", ws.remotes.join(", "), theme),
-            row("Valid", ws.valid.to_string(), theme),
-            row("Created", ws.created_at.clone(), theme),
-            row(
-                "Commands",
-                ":workspace add|clone|use|validate|refresh|remove",
-                theme,
-            ),
-        ],
-        None => vec![row(
-            "Next",
-            "Register a local void-packages tree with :workspace add <path>",
-            theme,
-        )],
+        Some(ws) => format!(
+            "Name            {}\nPath            {}\nBranch          {}\nRemotes         {}\nValid           {}\nCreated         {}\n\nCommands\n  :workspace add|clone|use|validate|refresh|remove",
+            ws.name,
+            ws.path.display(),
+            ws.branch,
+            ws.remotes.join(", "),
+            ws.valid,
+            ws.created_at
+        ),
+        None => "Next\n  Register a local void-packages tree with :workspace add <path>".into(),
     };
-    frame.render_widget(
-        Paragraph::new(Text::from(detail))
-            .wrap(Wrap { trim: false })
-            .block(panel(" Details ", theme)),
+    render_text_panel(
+        frame,
         chunks[1],
+        ui,
+        PanelId::WorkspaceDetail,
+        " Details ",
+        &detail,
+        theme,
     );
 }
 
-fn render_packages(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
-    let chunks = Layout::horizontal([Constraint::Percentage(45), Constraint::Min(0)]).split(area);
+// ---- Packages ------------------------------------------------------------
+
+fn render_packages(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
+    let narrow = area.width < 55;
+    let chunks = if narrow {
+        Layout::vertical([Constraint::Percentage(45), Constraint::Min(1)]).split(area)
+    } else {
+        Layout::horizontal([Constraint::Percentage(45), Constraint::Min(1)]).split(area)
+    };
     let packages = app.filtered_packages();
     let items: Vec<ListItem> = packages
         .iter()
-        .enumerate()
-        .map(|(index, item)| {
-            let style = if index == app.package_index {
-                Style::default()
-                    .fg(theme.primary)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.text)
-            };
+        .map(|item| {
             let version = item.version.clone().unwrap_or_else(|| "unknown".into());
             ListItem::new(Line::from(Span::styled(
                 format!(
@@ -343,57 +522,102 @@ fn render_packages(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
                     truncate(&version, 14),
                     item.description.as_deref().unwrap_or("")
                 ),
-                style,
+                Style::default().fg(theme.text),
             )))
         })
         .collect();
     let title = format!(" srcpkgs ({}) — filter: {} ", packages.len(), app.filter);
-    frame.render_widget(List::new(items).block(panel(&title, theme)), chunks[0]);
+    render_list_panel(
+        frame,
+        chunks[0],
+        ui,
+        PanelId::PackageList,
+        &title,
+        ListContent {
+            items,
+            selected: Some(app.package_index),
+        },
+        theme,
+    );
 
     let detail = match app.selected_package() {
-        Some(pkg) => vec![
-            row("Name", pkg.name, theme),
-            row(
-                "Version",
-                pkg.version.unwrap_or_else(|| "unknown".into()),
-                theme,
-            ),
-            row(
-                "Build style",
-                pkg.build_style.unwrap_or_else(|| "unknown".into()),
-                theme,
-            ),
-            row("Path", pkg.path.display().to_string(), theme),
-            row(
-                "Keys",
-                "Enter template · e edit · v validate · b build",
-                theme,
-            ),
-            row("Commands", ":pkg new|duplicate|rename|open", theme),
-        ],
-        None => vec![row(
-            "Next",
-            "Add a workspace or create a package with :pkg new <name>",
-            theme,
-        )],
+        Some(pkg) => format!(
+            "Name            {}\nVersion         {}\nBuild style     {}\nPath            {}\n\nKeys\n  Enter template · e edit · v validate · b build\n\nCommands\n  :pkg new|duplicate|rename|open",
+            pkg.name,
+            pkg.version.unwrap_or_else(|| "unknown".into()),
+            pkg.build_style.unwrap_or_else(|| "unknown".into()),
+            pkg.path.display()
+        ),
+        None => "Next\n  Add a workspace or create a package with :pkg new <name>".into(),
     };
-    frame.render_widget(
-        Paragraph::new(Text::from(detail))
-            .wrap(Wrap { trim: false })
-            .block(panel(" Selected package ", theme)),
+    render_text_panel(
+        frame,
         chunks[1],
+        ui,
+        PanelId::PackageDetail,
+        " Selected package ",
+        &detail,
+        theme,
     );
 }
 
-fn render_template(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
-    let chunks = Layout::horizontal([Constraint::Percentage(42), Constraint::Min(0)]).split(area);
+// ---- Package Studio (Template / Dependencies / Patches) ------------------
+
+fn render_tabs(
+    frame: &mut Frame,
+    area: Rect,
+    ui: &mut UiState,
+    active: Screen,
+    theme: Theme,
+) -> Rect {
+    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(area);
+    let tabs = [
+        (" Template ", Screen::Template),
+        (" Dependencies ", Screen::Dependencies),
+        (" Patches ", Screen::Patches),
+    ];
+    let widths: Vec<Constraint> = tabs
+        .iter()
+        .map(|(label, _)| Constraint::Length(label.len() as u16 + 2))
+        .collect();
+    let columns = Layout::horizontal(widths).split(chunks[0]);
+    for ((label, screen), column) in tabs.iter().zip(columns.iter()) {
+        let selected = *screen == active;
+        let style = if selected {
+            Style::default()
+                .fg(theme.primary)
+                .bg(theme.selection)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.muted)
+        };
+        frame.render_widget(Paragraph::new(*label).style(style), *column);
+        ui.mouse.push(*column, HitId::Screen(*screen));
+    }
+    chunks[1]
+}
+
+fn render_template(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
+    let body = render_tabs(frame, area, ui, Screen::Template, theme);
+    let narrow = body.width < 60;
+    let chunks = if narrow {
+        Layout::vertical([
+            Constraint::Percentage(35),
+            Constraint::Percentage(40),
+            Constraint::Min(1),
+        ])
+        .split(body)
+    } else {
+        Layout::horizontal([Constraint::Percentage(42), Constraint::Min(1)]).split(body)
+    };
+
     let mut vars: Vec<(String, String)> = app
         .template
         .as_ref()
         .map(|info| {
             info.vars
                 .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
+                .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         })
         .unwrap_or_default();
@@ -403,45 +627,75 @@ fn render_template(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         .map(|(key, value)| {
             ListItem::new(Line::from(vec![
                 Span::styled(format!(" {key:<20}"), Style::default().fg(theme.accent)),
-                Span::styled(truncate(&value, 60), Style::default().fg(theme.text)),
+                Span::styled(truncate(&value, 50), Style::default().fg(theme.text)),
             ]))
         })
         .collect();
-    frame.render_widget(
-        List::new(items).block(panel(" Parsed variables ", theme)),
+    render_list_panel(
+        frame,
         chunks[0],
+        ui,
+        PanelId::TemplateVars,
+        " Parsed variables ",
+        ListContent {
+            items,
+            selected: None,
+        },
+        theme,
     );
 
-    let right = Layout::vertical([Constraint::Min(0), Constraint::Length(8)]).split(chunks[1]);
+    let (raw_area, validation_area) = if narrow {
+        let rows =
+            Layout::vertical([Constraint::Percentage(60), Constraint::Min(1)]).split(chunks[1]);
+        (rows[0], rows[1])
+    } else {
+        let right = Layout::vertical([Constraint::Min(1), Constraint::Length(8)]).split(chunks[1]);
+        (right[0], right[1])
+    };
     let raw = app
         .template
         .as_ref()
         .map(|info| info.raw.clone())
         .unwrap_or_else(|| "No template selected.".into());
-    frame.render_widget(
-        Paragraph::new(raw)
-            .wrap(Wrap { trim: false })
-            .block(panel(" template (read-only) ", theme)),
-        right[0],
+    render_text_panel(
+        frame,
+        raw_area,
+        ui,
+        PanelId::TemplateRaw,
+        " template (read-only) ",
+        &raw,
+        theme,
     );
-    let findings = app
-        .findings
-        .iter()
-        .take(10)
-        .map(|item| {
-            ListItem::new(Line::from(Span::styled(
-                format!(" {} {}", severity_mark(item.severity), item.title),
-                Style::default().fg(severity_color(item.severity, theme)),
-            )))
-        })
-        .collect::<Vec<_>>();
-    frame.render_widget(
-        List::new(findings).block(panel(" Validation ", theme)),
-        right[1],
+
+    let validation = if app.findings.is_empty() {
+        "No static findings. Run :template validate (v).".to_string()
+    } else {
+        app.findings
+            .iter()
+            .map(|item| {
+                format!(
+                    " {} {} — {}",
+                    severity_mark(item.severity),
+                    item.title,
+                    item.detail
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    render_text_panel(
+        frame,
+        validation_area,
+        ui,
+        PanelId::TemplateValidation,
+        " Validation ",
+        &validation,
+        theme,
     );
 }
 
-fn render_dependencies(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+fn render_dependencies(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
+    let body = render_tabs(frame, area, ui, Screen::Dependencies, theme);
     let items: Vec<ListItem> = app
         .dependencies
         .iter()
@@ -464,87 +718,204 @@ fn render_dependencies(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             )))
         })
         .collect();
-    frame.render_widget(List::new(items).block(panel(" Dependencies ", theme)), area);
+    let title = format!(" Dependencies ({}) ", app.dependencies.len());
+    render_list_panel(
+        frame,
+        body,
+        ui,
+        PanelId::DependencyList,
+        &title,
+        ListContent {
+            items,
+            selected: None,
+        },
+        theme,
+    );
 }
 
-fn render_patches(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
-    let chunks = Layout::horizontal([Constraint::Percentage(42), Constraint::Min(0)]).split(area);
+fn render_patches(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
+    let body = render_tabs(frame, area, ui, Screen::Patches, theme);
+    let narrow = body.width < 55;
+    let chunks = if narrow {
+        Layout::vertical([Constraint::Percentage(35), Constraint::Min(1)]).split(body)
+    } else {
+        Layout::horizontal([Constraint::Percentage(42), Constraint::Min(1)]).split(body)
+    };
     let items: Vec<ListItem> = app
         .patches
         .iter()
-        .enumerate()
-        .map(|(index, path)| {
-            let style = if index == app.patch_index {
-                Style::default()
-                    .fg(theme.primary)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.text)
-            };
-            ListItem::new(Line::from(Span::styled(path.display().to_string(), style)))
+        .map(|path| {
+            ListItem::new(Line::from(Span::styled(
+                path.display().to_string(),
+                Style::default().fg(theme.text),
+            )))
         })
         .collect();
-    frame.render_widget(List::new(items).block(panel(" Patches ", theme)), chunks[0]);
+    render_list_panel(
+        frame,
+        chunks[0],
+        ui,
+        PanelId::PatchList,
+        " Patches ",
+        ListContent {
+            items,
+            selected: Some(app.patch_index),
+        },
+        theme,
+    );
 
     let preview = app
         .patches
         .get(app.patch_index)
         .and_then(|path| std::fs::read_to_string(path).ok())
         .unwrap_or_else(|| "No patch selected.".into());
-    frame.render_widget(
-        Paragraph::new(preview)
-            .wrap(Wrap { trim: false })
-            .block(panel(" Patch preview ", theme)),
+    render_text_panel(
+        frame,
         chunks[1],
+        ui,
+        PanelId::PatchPreview,
+        " Patch preview ",
+        &preview,
+        theme,
     );
 }
 
-fn render_build_center(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
-    let chunks = Layout::horizontal([Constraint::Length(22), Constraint::Min(0)]).split(area);
-    let ops: Vec<ListItem> = BuildOp::all()
-        .iter()
-        .enumerate()
-        .map(|(index, op)| {
-            let style = if index == app.build_op_index {
-                Style::default()
-                    .fg(theme.primary)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.muted)
-            };
-            ListItem::new(Line::from(Span::styled(format!(" {}", op.as_str()), style)))
-        })
-        .collect();
-    frame.render_widget(
-        List::new(ops).block(panel(" xbps-src phases ", theme)),
-        chunks[0],
-    );
+// ---- Build Center --------------------------------------------------------
+
+fn render_build_center(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
+    let narrow = area.width < 62;
+    if narrow {
+        let chunks = Layout::vertical([
+            Constraint::Length(12),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(7),
+            Constraint::Length(5),
+        ])
+        .split(area);
+        render_build_phases(frame, chunks[0], app, ui, theme);
+        render_build_buttons(frame, chunks[1], app, ui, theme);
+        render_build_log(frame, chunks[2], app, ui, theme);
+        render_build_history(frame, chunks[3], app, ui, theme);
+        if area.height >= 26 {
+            render_build_outputs(frame, chunks[4], app, ui, theme);
+        }
+        return;
+    }
+
+    let columns = Layout::horizontal([Constraint::Length(22), Constraint::Min(1)]).split(area);
+    let left = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).split(columns[0]);
+    render_build_phases(frame, left[0], app, ui, theme);
+    render_build_buttons(frame, left[1], app, ui, theme);
 
     let right = Layout::vertical([
-        Constraint::Min(0),
+        Constraint::Length(2),
+        Constraint::Min(1),
         Constraint::Length(8),
         Constraint::Length(6),
     ])
-    .split(chunks[1]);
-    let lines = &app.build_logs;
-    let take = lines.len().min(right[0].height.saturating_sub(2) as usize);
-    let start = lines.len() - take;
-    let logs = if take == 0 {
-        "No live log. Select a package and phase, then press Enter or b.".into()
+    .split(columns[1]);
+    render_build_log(frame, right[1], app, ui, theme);
+    render_build_history(frame, right[2], app, ui, theme);
+    if area.height >= 24 {
+        render_build_outputs(frame, right[3], app, ui, theme);
     } else {
-        lines[start..].join("\n")
-    };
-    frame.render_widget(
-        Paragraph::new(logs)
-            .wrap(Wrap { trim: false })
-            .block(panel(&format!(" Logs — {} lines ", lines.len()), theme)),
-        right[0],
-    );
+        ui.mouse.push(right[3], HitId::Panel(PanelId::BuildOutputs));
+    }
+    // The top row of the right column holds Refresh / Clear.
+    render_build_top_buttons(frame, right[0], ui, theme);
+}
 
-    let history: Vec<ListItem> = app
+fn render_build_phases(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
+    let items: Vec<ListItem> = BuildOp::all()
+        .iter()
+        .map(|op| {
+            ListItem::new(Line::from(Span::styled(
+                format!(" {}", op.as_str()),
+                Style::default().fg(theme.text),
+            )))
+        })
+        .collect();
+    render_list_panel(
+        frame,
+        area,
+        ui,
+        PanelId::BuildPhases,
+        " xbps-src phases ",
+        ListContent {
+            items,
+            selected: Some(app.build_op_index),
+        },
+        theme,
+    );
+}
+
+fn render_build_buttons(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
+    let buttons = [
+        ("Build", ButtonId::Build, app.active_build_id.is_none()),
+        (
+            "Cancel",
+            ButtonId::CancelBuild,
+            app.active_build_id.is_some(),
+        ),
+    ];
+    render_button_row(frame, area, ui, &buttons, theme);
+}
+
+fn render_build_top_buttons(frame: &mut Frame, area: Rect, ui: &mut UiState, theme: Theme) {
+    let buttons = [
+        ("Refresh", ButtonId::Refresh, true),
+        ("Clear log", ButtonId::ClearLog, true),
+    ];
+    render_button_row(frame, area, ui, &buttons, theme);
+}
+
+fn render_build_log(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
+    let focused = ui.focus.is_focused(PanelId::BuildLog);
+    let block = panel(" Logs ", theme, focused);
+    let inner = block.inner(area);
+    ui.build_log.viewport = inner.height as usize;
+    ui.build_log.sync(
+        &app.build_logs,
+        inner.width as usize,
+        app.build_log_revision,
+    );
+    let (errors, warnings) = ui.build_log.counts();
+    let mode = if ui.build_log.follow {
+        "FOLLOW"
+    } else {
+        "PAUSED"
+    };
+    let title = format!(
+        " Logs — {} lines · E:{} W:{} · {} ",
+        app.build_logs.len(),
+        errors,
+        warnings,
+        mode
+    );
+    let block = panel(&title, theme, focused);
+    let lines: Vec<Line> = ui
+        .build_log
+        .visible()
+        .iter()
+        .map(|row| Line::from(Span::styled(row.text.clone(), log_style(row.kind, theme))))
+        .collect();
+    let text = if lines.is_empty() {
+        Text::from(Line::from(Span::styled(
+            "No live log. Select a package and phase, then press Enter or b.",
+            Style::default().fg(theme.muted),
+        )))
+    } else {
+        Text::from(lines)
+    };
+    frame.render_widget(Paragraph::new(text).block(block), area);
+    ui.mouse.push(inner, HitId::Panel(PanelId::BuildLog));
+}
+
+fn render_build_history(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
+    let items: Vec<ListItem> = app
         .builds
         .iter()
-        .take(12)
         .map(|build| {
             ListItem::new(Line::from(Span::styled(
                 format!(
@@ -559,15 +930,24 @@ fn render_build_center(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             )))
         })
         .collect();
-    frame.render_widget(
-        List::new(history).block(panel(" History ", theme)),
-        right[1],
+    render_list_panel(
+        frame,
+        area,
+        ui,
+        PanelId::BuildHistory,
+        " History ",
+        ListContent {
+            items,
+            selected: Some(app.build_index),
+        },
+        theme,
     );
+}
 
-    let outputs: Vec<ListItem> = app
+fn render_build_outputs(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
+    let mut items: Vec<ListItem> = app
         .outputs
         .iter()
-        .take(20)
         .map(|item| {
             ListItem::new(Line::from(Span::styled(
                 format!(
@@ -580,96 +960,105 @@ fn render_build_center(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
             )))
         })
         .collect();
-    let outputs = if outputs.is_empty() {
-        vec![ListItem::new(Line::from(Span::styled(
+    if items.is_empty() {
+        items.push(ListItem::new(Line::from(Span::styled(
             " No .xbps files in hostdir/binpkgs yet — run the pkg phase first.",
             Style::default().fg(theme.muted),
-        )))]
-    } else {
-        outputs
-    };
-    frame.render_widget(
-        List::new(outputs).block(panel(" Built packages (hostdir/binpkgs) ", theme)),
-        right[2],
+        ))));
+    }
+    render_list_panel(
+        frame,
+        area,
+        ui,
+        PanelId::BuildOutputs,
+        " Built packages (hostdir/binpkgs) ",
+        ListContent {
+            items,
+            selected: None,
+        },
+        theme,
     );
 }
 
-fn render_diagnostics(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
-    let chunks = Layout::horizontal([Constraint::Percentage(44), Constraint::Min(0)]).split(area);
+// ---- Diagnostics ---------------------------------------------------------
+
+fn render_diagnostics(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
+    let narrow = area.width < 55;
+    let chunks = if narrow {
+        Layout::vertical([Constraint::Percentage(40), Constraint::Min(1)]).split(area)
+    } else {
+        Layout::horizontal([Constraint::Percentage(44), Constraint::Min(1)]).split(area)
+    };
     let items: Vec<ListItem> = app
         .findings
         .iter()
-        .enumerate()
-        .map(|(index, finding)| {
-            let style = if index == app.diagnostic_index {
-                Style::default()
-                    .fg(severity_color(finding.severity, theme))
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(severity_color(finding.severity, theme))
-            };
+        .map(|finding| {
             ListItem::new(Line::from(Span::styled(
                 format!(" {} {}", severity_mark(finding.severity), finding.title),
-                style,
+                Style::default().fg(severity_color(finding.severity, theme)),
             )))
         })
         .collect();
-    frame.render_widget(
-        List::new(items).block(panel(" Evidence-based diagnostics ", theme)),
+    render_list_panel(
+        frame,
         chunks[0],
+        ui,
+        PanelId::DiagnosticList,
+        " Evidence-based diagnostics ",
+        ListContent {
+            items,
+            selected: Some(app.diagnostic_index),
+        },
+        theme,
     );
 
     let detail = match app.findings.get(app.diagnostic_index) {
-        Some(finding) => vec![
-            row("Severity", format!("{:?}", finding.severity), theme),
-            row("Detail", finding.detail.clone(), theme),
-            row(
-                "Evidence",
-                finding.evidence.clone().unwrap_or_else(|| "none".into()),
-                theme,
-            ),
-            row(
-                "Line",
-                finding
-                    .line
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "n/a".into()),
-                theme,
-            ),
-            row("Verified", finding.verified.to_string(), theme),
-        ],
-        None => vec![row(
-            "Next",
-            ":template validate, :workspace validate or :diagnose last",
-            theme,
-        )],
+        Some(finding) => format!(
+            "Severity        {:?}\nDetail          {}\nEvidence        {}\nLine            {}\nVerified        {}\n\nEnter copies the evidence to the status line.",
+            finding.severity,
+            finding.detail,
+            finding.evidence.clone().unwrap_or_else(|| "none".into()),
+            finding
+                .line
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "n/a".into()),
+            finding.verified
+        ),
+        None => "Next\n  :template validate, :workspace validate or :diagnose last".into(),
     };
-    frame.render_widget(
-        Paragraph::new(Text::from(detail))
-            .wrap(Wrap { trim: false })
-            .block(panel(" Finding ", theme)),
+    render_text_panel(
+        frame,
         chunks[1],
+        ui,
+        PanelId::DiagnosticDetail,
+        " Finding ",
+        &detail,
+        theme,
     );
 }
 
-fn render_git(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
-    let chunks = Layout::horizontal([Constraint::Percentage(42), Constraint::Min(0)]).split(area);
+// ---- Git -----------------------------------------------------------------
+
+fn render_git(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
+    let narrow = area.width < 60;
+    let chunks = if narrow {
+        Layout::vertical([
+            Constraint::Percentage(35),
+            Constraint::Length(8),
+            Constraint::Min(1),
+        ])
+        .split(area)
+    } else {
+        Layout::horizontal([Constraint::Percentage(42), Constraint::Min(1)]).split(area)
+    };
     let items: Vec<ListItem> = app
         .git
         .changes
         .iter()
-        .enumerate()
-        .map(|(index, change)| {
-            let style = if index == app.git_index {
-                Style::default()
-                    .fg(theme.primary)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.text)
-            };
+        .map(|change| {
             ListItem::new(Line::from(Span::styled(
                 format!(" {:<4} {}", change.status, change.path),
-                style,
+                Style::default().fg(theme.text),
             )))
         })
         .collect();
@@ -678,179 +1067,169 @@ fn render_git(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
     } else {
         " Working tree "
     };
-    frame.render_widget(
-        List::new(items).block(panel(title, theme)),
+    render_list_panel(
+        frame,
         chunks[0],
+        ui,
+        PanelId::GitChanges,
+        title,
+        ListContent {
+            items,
+            selected: Some(app.git_index),
+        },
+        theme,
     );
 
-    let right = Layout::vertical([Constraint::Length(8), Constraint::Min(0)]).split(chunks[1]);
-    let summary = vec![
-        row("Branch", app.git.branch.clone(), theme),
-        row("Remotes", app.git.remotes.join(", "), theme),
-        row("Changes", app.git.changes.len().to_string(), theme),
-        row(
-            "Recent",
-            app.git
-                .log
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "none".into()),
-            theme,
-        ),
-        row(
-            "Commands",
-            ":git status|diff|stage|commit|fetch|pull|push",
-            theme,
-        ),
-    ];
-    frame.render_widget(
-        Paragraph::new(Text::from(summary))
-            .wrap(Wrap { trim: false })
-            .block(panel(" Repository ", theme)),
-        right[0],
+    let (summary_area, diff_area) = if narrow {
+        (chunks[1], chunks[2])
+    } else {
+        let right = Layout::vertical([Constraint::Length(8), Constraint::Min(1)]).split(chunks[1]);
+        (right[0], right[1])
+    };
+    let summary = format!(
+        "Branch          {}\nRemotes         {}\nChanges         {}\nRecent          {}\n\nCommands\n  :git status|diff|stage|commit|fetch|pull|push",
+        app.git.branch,
+        app.git.remotes.join(", "),
+        app.git.changes.len(),
+        app.git.log.first().cloned().unwrap_or_else(|| "none".into())
     );
+    render_text_panel(
+        frame,
+        summary_area,
+        ui,
+        PanelId::GitSummary,
+        " Repository ",
+        &summary,
+        theme,
+    );
+
     let diff = if app.git.diff.is_empty() {
-        "No diff loaded. Run :git diff.".into()
+        "No diff loaded. Run :git diff (or click Diff).".to_string()
     } else {
         app.git.diff.clone()
     };
-    frame.render_widget(
-        Paragraph::new(diff)
-            .wrap(Wrap { trim: false })
-            .block(panel(" Diff ", theme)),
-        right[1],
+    render_text_panel(
+        frame,
+        diff_area,
+        ui,
+        PanelId::GitDiff,
+        " Diff ",
+        &diff,
+        theme,
+    );
+
+    if !narrow {
+        // Action buttons live in the summary panel's bottom row.
+        let buttons = [
+            ("Status", ButtonId::GitStatus, true),
+            ("Diff", ButtonId::GitDiff, true),
+            ("Stage", ButtonId::StageSelected, true),
+        ];
+        let row = Rect::new(
+            summary_area.x,
+            summary_area.y + summary_area.height.saturating_sub(1),
+            summary_area.width,
+            1,
+        );
+        render_button_row(frame, row, ui, &buttons, theme);
+    }
+}
+
+// ---- Settings ------------------------------------------------------------
+
+fn render_settings(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
+    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).split(area);
+    let text = format!(
+        "Theme           {}\nJobs            {}\nEditor          {}\nConfirm danger  {}\nCheck installed {}\nData directory  {}\n\nCommands\n  :theme dark|light · :jobs <n> · :editor <cmd>\n\nTheme key\n  t toggles dark/light while on Settings",
+        app.settings.theme.as_str(),
+        app.settings.jobs,
+        app.settings.editor,
+        app.settings.confirm_dangerous,
+        app.settings.check_installed,
+        crate::utils::path::data_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "unknown".into())
+    );
+    render_text_panel(
+        frame,
+        chunks[0],
+        ui,
+        PanelId::Settings,
+        " Settings ",
+        &text,
+        theme,
+    );
+    render_button_row(
+        frame,
+        chunks[1],
+        ui,
+        &[("Toggle theme", ButtonId::ToggleTheme, true)],
+        theme,
     );
 }
 
-fn render_settings(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
-    let rows = vec![
-        row("Theme", app.settings.theme.as_str(), theme),
-        row("Jobs", app.settings.jobs.to_string(), theme),
-        row("Editor", app.settings.editor.clone(), theme),
-        row(
-            "Confirm danger",
-            app.settings.confirm_dangerous.to_string(),
-            theme,
-        ),
-        row(
-            "Check installed",
-            app.settings.check_installed.to_string(),
-            theme,
-        ),
-        row(
-            "Data directory",
-            crate::utils::path::data_dir()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| "unknown".into()),
-            theme,
-        ),
-        row(
-            "Commands",
-            ":theme dark|light · :jobs <n> · :editor <cmd>",
-            theme,
-        ),
-        row("Theme key", "t toggles dark/light while on Settings", theme),
-    ];
-    frame.render_widget(
-        Paragraph::new(Text::from(rows))
-            .wrap(Wrap { trim: false })
-            .block(panel(" Settings ", theme)),
-        area,
-    );
+// ---- Overlays ------------------------------------------------------------
+
+fn render_help(frame: &mut Frame, area: Rect, _app: &App, ui: &mut UiState, theme: Theme) {
+    let popup = centered(area, 78, 78);
+    frame.render_widget(Clear, popup);
+    let block = panel(" Help — ? or Esc to close ", theme, false);
+    let inner = block.inner(popup);
+    let text = help_text();
+    ui.help.viewport = inner.height as usize;
+    let (_, rows) = ui.help.visible(&text, inner.width as usize);
+    let lines: Vec<Line> = rows
+        .iter()
+        .map(|row| styled_text_line(row, theme))
+        .collect();
+    frame.render_widget(Paragraph::new(Text::from(lines)).block(block), popup);
+    ui.mouse.push(inner, HitId::Panel(PanelId::Help));
 }
 
-fn render_help(frame: &mut Frame, area: Rect, theme: Theme) {
-    let popup = centered(area, 70, 70);
+fn help_text() -> String {
+    let mut text = String::new();
+    text.push_str("Navigation\n");
+    text.push_str("  Tab / Shift+Tab   focus next / previous panel\n");
+    text.push_str("  j / k or arrows   move or scroll\n");
+    text.push_str("  Home / End        beginning / end\n");
+    text.push_str("  PageUp / PageDown scroll by a viewport\n");
+    text.push_str("  Enter             activate selection\n");
+    text.push_str("  Esc               close overlay or message\n\n");
+    text.push_str("Actions\n");
+    text.push_str("  e edit template · v validate · b build selected\n");
+    text.push_str("  x cancel build · r refresh · t theme (Settings)\n");
+    text.push_str("  : command line · / filter packages · Ctrl+K palette\n\n");
+    text.push_str("Mouse\n");
+    text.push_str("  Wheel scrolls the panel under the pointer.\n");
+    text.push_str("  Click a screen, list row, tab or button to activate it.\n\n");
+    text.push_str("Build Center\n");
+    text.push_str("  New output follows the tail automatically. Scrolling up\n");
+    text.push_str("  pauses follow; End resumes it. The title shows FOLLOW or\n");
+    text.push_str("  PAUSED and the live error/warning counts.\n\n");
+    text.push_str("Real workflow\n");
+    text.push_str("  2  :workspace add <void-packages path> or clone\n");
+    text.push_str("  3  :pkg new <name>, then e to edit the template\n");
+    text.push_str("  7  choose an xbps-src phase and press Enter\n");
+    text.push_str("  8  :template validate · :deps cycles · :diagnose last\n");
+    text.push_str("  6  :patch new <name> to create a package patch\n\n");
+    text.push_str("Commands\n");
+    text.push_str("  :help · :workspace add|clone|use|remove|validate|refresh\n");
+    text.push_str("  :pkg list|new|duplicate|rename|open\n");
+    text.push_str("  :build <phase> [pkg] · :build cancel · :build logs <index>\n");
+    text.push_str("  :source verify|download|extract|github <url>\n");
+    text.push_str("  :git status|diff|stage|unstage|commit|checkout|fetch|pull|push\n");
+    text.push_str("  :release list|index|info <name> · :diagnose last|<id>\n");
+    text
+}
+
+fn render_confirm(frame: &mut Frame, area: Rect, confirm: &crate::app::Confirm, theme: Theme) {
+    let popup = centered(area, 60, 34);
     frame.render_widget(Clear, popup);
     let lines = vec![
-        heading(" VoidForge keys ", theme),
-        row(
-            "Navigation",
-            "1-0 screens · Tab/Shift+Tab next screen · j/k or arrows · Enter activate",
-            theme,
-        ),
-        row(
-            "Actions",
-            "e edit template · v validate · b build selected · x cancel build · r refresh",
-            theme,
-        ),
-        row(
-            "Command",
-            ": opens command line · / package filter · Esc closes overlay",
-            theme,
-        ),
-        row(
-            "Quit",
-            "q or Ctrl+C; active builds require confirmation",
-            theme,
-        ),
-        heading(" Real workflow ", theme),
-        row(
-            "2",
-            ":workspace add <void-packages path> or :workspace clone <url>",
-            theme,
-        ),
-        row("3", ":pkg new <name>, then e to edit template", theme),
-        row(
-            "8",
-            ":template validate · :deps cycles · :diagnose last",
-            theme,
-        ),
-        row(
-            "7",
-            "Build Center: choose xbps-src phase and press Enter",
-            theme,
-        ),
-        row(
-            "6",
-            "Patches: :patch new <name> to edit a package patch",
-            theme,
-        ),
-        heading(" Commands ", theme),
-        row("Help", ":help shows this overlay", theme),
-        row(
-            "Workspace",
-            ":workspace add|clone|use|remove|validate|refresh",
-            theme,
-        ),
-        row("Packages", ":pkg list|new|duplicate|rename|open", theme),
-        row(
-            "Build",
-            ":build <phase> [pkg] · :build cancel · :build logs <index>",
-            theme,
-        ),
-        row(
-            "Source",
-            ":source verify|download|extract|github <url>",
-            theme,
-        ),
-        row(
-            "Git",
-            ":git status|diff|stage|unstage|commit|checkout|fetch|pull|push",
-            theme,
-        ),
-        row("Release", ":release list|index|info <name>", theme),
-    ];
-    frame.render_widget(
-        Paragraph::new(Text::from(lines))
-            .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Help ")
-                    .style(Style::default().bg(theme.surface).fg(theme.text))
-                    .border_style(Style::default().fg(theme.primary)),
-            ),
-        popup,
-    );
-}
-
-fn render_confirm(frame: &mut Frame, area: Rect, app: &crate::app::Confirm, theme: Theme) {
-    let popup = centered(area, 55, 30);
-    frame.render_widget(Clear, popup);
-    let lines = vec![
-        heading(&app.title, theme),
-        row("Detail", app.detail.clone(), theme),
+        heading(&confirm.title, theme),
+        Line::from(""),
+        row("Detail", confirm.detail.clone(), theme),
+        Line::from(""),
         row("Confirm", "Enter", theme),
         row("Cancel", "Esc", theme),
     ];
@@ -868,12 +1247,204 @@ fn render_confirm(frame: &mut Frame, area: Rect, app: &crate::app::Confirm, them
     );
 }
 
-fn panel(title: &str, theme: Theme) -> Block<'_> {
+fn render_palette(frame: &mut Frame, area: Rect, _app: &App, ui: &mut UiState, theme: Theme) {
+    let popup = centered(area, 70, 60);
+    frame.render_widget(Clear, popup);
+    let chunks = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(popup);
+    let input = {
+        let (before, after) = ui.palette.query.split_at(ui.palette.cursor);
+        format!(":{before}█{after}")
+    };
+    frame.render_widget(
+        Paragraph::new(input).block(panel(" Command palette ", theme, true)),
+        chunks[0],
+    );
+
+    let matches = palette_matches(&ui.palette.query);
+    let items: Vec<ListItem> = matches
+        .iter()
+        .map(|index| {
+            let (label, command) = PALETTE_COMMANDS[*index];
+            ListItem::new(Line::from(vec![
+                Span::styled(format!(" {label:<28}"), Style::default().fg(theme.text)),
+                Span::styled(command, Style::default().fg(theme.muted)),
+            ]))
+        })
+        .collect();
+    let selected = ui.palette.selected.min(matches.len().saturating_sub(1));
+    let offset = {
+        let slot = &mut ui.lists.palette;
+        slot.viewport = chunks[1].height.saturating_sub(2) as usize;
+        slot.select(selected, matches.len());
+        slot.state.offset()
+    };
+    let list = List::new(items)
+        .block(panel(" Matching commands ", theme, false))
+        .highlight_style(Style::default().bg(theme.selection).fg(theme.primary));
+    frame.render_stateful_widget(list, chunks[1], &mut ui.lists.palette.state);
+    let inner = Block::default().borders(Borders::ALL).inner(chunks[1]);
+    ui.mouse.push(chunks[1], HitId::Panel(PanelId::Palette));
+    for index in offset..(offset + inner.height as usize).min(matches.len()) {
+        let y = inner.y + (index - offset) as u16;
+        ui.mouse.push(
+            Rect::new(inner.x, y, inner.width, 1),
+            HitId::PaletteItem(index),
+        );
+    }
+}
+
+// ---- Reusable pieces -----------------------------------------------------
+
+/// The data a list panel needs in addition to its position and identity.
+/// Bundling it keeps `render_list_panel` within a readable argument count.
+struct ListContent<'a> {
+    items: Vec<ListItem<'a>>,
+    selected: Option<usize>,
+}
+
+fn render_list_panel(
+    frame: &mut Frame,
+    area: Rect,
+    ui: &mut UiState,
+    id: PanelId,
+    title: &str,
+    content: ListContent<'_>,
+    theme: Theme,
+) {
+    let selectable = content.selected.is_some();
+    let focused = ui.focus.is_focused(id);
+    let block = panel(title, theme, focused);
+    let inner = block.inner(area);
+    let count = content.items.len();
+    let offset = {
+        let slot = slot_mut(&mut ui.lists, id);
+        slot.viewport = inner.height as usize;
+        if selectable {
+            slot.select(content.selected.unwrap_or(0), count);
+        }
+        slot.state.offset()
+    };
+    let widget = List::new(content.items)
+        .block(block)
+        .highlight_style(
+            Style::default()
+                .bg(theme.selection)
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol(if selectable { "▸ " } else { "  " });
+    frame.render_stateful_widget(widget, area, &mut slot_mut(&mut ui.lists, id).state);
+    ui.mouse.push(inner, HitId::Panel(id));
+    if selectable {
+        let end = (offset + inner.height as usize).min(count);
+        for index in offset..end {
+            let y = inner.y + (index - offset) as u16;
+            ui.mouse.push(
+                Rect::new(inner.x, y, inner.width, 1),
+                HitId::ListItem { panel: id, index },
+            );
+        }
+    }
+}
+
+fn render_text_panel(
+    frame: &mut Frame,
+    area: Rect,
+    ui: &mut UiState,
+    id: PanelId,
+    title: &str,
+    text: &str,
+    theme: Theme,
+) {
+    let focused = ui.focus.is_focused(id);
+    let block = panel(title, theme, focused);
+    let inner = block.inner(area);
+    let state = text_state_mut(&mut ui.text, id);
+    state.viewport = inner.height as usize;
+    let (_, rows) = state.visible(text, inner.width as usize);
+    let lines: Vec<Line> = rows
+        .iter()
+        .map(|row| styled_text_line(row, theme))
+        .collect();
+    frame.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
+    ui.mouse.push(inner, HitId::Panel(id));
+}
+
+fn render_button_row(
+    frame: &mut Frame,
+    area: Rect,
+    ui: &mut UiState,
+    buttons: &[(&str, ButtonId, bool)],
+    theme: Theme,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let widths: Vec<Constraint> = buttons
+        .iter()
+        .map(|(label, _, _)| Constraint::Length(label.len() as u16 + 4))
+        .collect();
+    let columns = Layout::horizontal(widths).split(area);
+    for ((label, id, enabled), column) in buttons.iter().zip(columns.iter()) {
+        let style = if *enabled {
+            Style::default()
+                .fg(theme.primary)
+                .bg(theme.surface_alt)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.muted).bg(theme.surface)
+        };
+        frame.render_widget(Paragraph::new(format!("[ {label} ]")).style(style), *column);
+        ui.mouse.push(*column, HitId::Button(*id));
+    }
+}
+
+fn slot_mut(lists: &mut Lists, id: PanelId) -> &mut ListSlot {
+    match id {
+        PanelId::Sidebar => &mut lists.sidebar,
+        PanelId::WorkspaceList => &mut lists.workspaces,
+        PanelId::PackageList => &mut lists.packages,
+        PanelId::TemplateVars => &mut lists.template_vars,
+        PanelId::DependencyList => &mut lists.dependencies,
+        PanelId::PatchList => &mut lists.patches,
+        PanelId::BuildPhases => &mut lists.build_ops,
+        PanelId::BuildHistory => &mut lists.build_history,
+        PanelId::BuildOutputs => &mut lists.outputs,
+        PanelId::DiagnosticList => &mut lists.diagnostics,
+        PanelId::GitChanges => &mut lists.git_changes,
+        PanelId::DashboardTools => &mut lists.tools,
+        PanelId::DashboardActivity => &mut lists.activity,
+        PanelId::Palette => &mut lists.palette,
+        _ => unreachable!("not a list panel"),
+    }
+}
+
+fn text_state_mut(states: &mut TextStates, id: PanelId) -> &mut ScrollState {
+    match id {
+        PanelId::DashboardHost => &mut states.dashboard_host,
+        PanelId::WorkspaceDetail => &mut states.workspace_detail,
+        PanelId::PackageDetail => &mut states.package_detail,
+        PanelId::TemplateRaw => &mut states.template_raw,
+        PanelId::TemplateValidation => &mut states.template_validation,
+        PanelId::PatchPreview => &mut states.patch_preview,
+        PanelId::DiagnosticDetail => &mut states.diagnostic_detail,
+        PanelId::GitSummary => &mut states.git_summary,
+        PanelId::GitDiff => &mut states.git_diff,
+        PanelId::Settings => &mut states.settings,
+        _ => unreachable!("not a text panel"),
+    }
+}
+
+fn panel(title: &str, theme: Theme, focused: bool) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
-        .title(title)
+        .title(title.to_string())
         .style(Style::default().bg(theme.surface).fg(theme.text))
-        .border_style(Style::default().fg(theme.border))
+        .border_style(Style::default().fg(if focused {
+            theme.border_focus
+        } else {
+            theme.border
+        }))
 }
 
 fn row(key: &str, value: impl Into<String>, theme: Theme) -> Line<'static> {
@@ -890,6 +1461,31 @@ fn heading(title: &str, theme: Theme) -> Line<'static> {
             .fg(theme.primary)
             .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
     ))
+}
+
+fn styled_text_line(row: &str, theme: Theme) -> Line<'static> {
+    let lower = row.to_ascii_lowercase();
+    let color = if lower.contains("error") || lower.contains("fatal") {
+        theme.error
+    } else if lower.contains("warning") || lower.contains("warn:") {
+        theme.warning
+    } else if lower.contains("=> ok") || lower.contains("success") {
+        theme.success
+    } else {
+        theme.text
+    };
+    Line::from(Span::styled(row.to_string(), Style::default().fg(color)))
+}
+
+fn log_style(kind: LogKind, theme: Theme) -> Style {
+    let color = match kind {
+        LogKind::Error => theme.error,
+        LogKind::Warning => theme.warning,
+        LogKind::Success => theme.success,
+        LogKind::Info => theme.accent,
+        LogKind::Normal => theme.text,
+    };
+    Style::default().fg(color)
 }
 
 fn centered(area: Rect, width_pct: u16, height_pct: u16) -> Rect {
@@ -956,10 +1552,69 @@ fn human_bytes(bytes: u64) -> String {
 }
 
 fn truncate(value: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if value.chars().count() <= max {
         value.to_string()
     } else {
         let text: String = value.chars().take(max.saturating_sub(1)).collect();
         format!("{}…", text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn render_at(app: &App, ui: &mut UiState, width: u16, height: u16) {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render(frame, app, ui)).unwrap();
+    }
+
+    #[test]
+    fn renders_every_screen_at_small_standard_and_large_sizes() {
+        let mut app = App::test_new();
+        for screen in Screen::ALL {
+            for (width, height) in [(40, 15), (80, 24), (120, 40), (200, 60)] {
+                let mut ui = UiState::new(screen);
+                app.switch_screen_for_test(screen);
+                render_at(&app, &mut ui, width, height);
+            }
+        }
+    }
+
+    #[test]
+    fn build_log_follow_indicator_reflects_state() {
+        let mut app = App::test_new();
+        app.build_logs = (0..50).map(|i| format!("line {i}")).collect();
+        app.build_log_revision = 1;
+        app.switch_screen_for_test(Screen::BuildCenter);
+        let mut ui = UiState::new(Screen::BuildCenter);
+        render_at(&app, &mut ui, 100, 30);
+        assert!(ui.build_log.follow);
+        ui.build_log.scroll(-1);
+        render_at(&app, &mut ui, 100, 30);
+        assert!(!ui.build_log.follow);
+        ui.build_log.end();
+        render_at(&app, &mut ui, 100, 30);
+        assert!(ui.build_log.follow);
+    }
+
+    #[test]
+    fn help_overlay_captures_mouse_regions() {
+        let mut app = App::test_new();
+        app.help = true;
+        let mut ui = UiState::new(app.screen);
+        render_at(&app, &mut ui, 100, 30);
+        assert!(!ui.mouse.regions.is_empty());
+        assert!(ui
+            .mouse
+            .regions
+            .iter()
+            .all(|region| matches!(region.id, HitId::Panel(PanelId::Help))));
     }
 }
