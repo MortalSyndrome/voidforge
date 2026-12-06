@@ -15,5 +15,6 @@ pub mod source;
 pub mod system;
 pub mod template;
 pub mod tui;
+pub mod update;
 pub mod utils;
 pub mod workspace;

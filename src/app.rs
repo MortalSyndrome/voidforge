@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -17,7 +18,9 @@ use crate::models::{
 };
 use crate::settings::{Settings, ThemeName};
 use crate::system::{self, ToolScope};
-use crate::{deps, diagnostics, git, package, patches, release, source, template, workspace};
+use crate::{
+    deps, diagnostics, git, package, patches, release, source, template, update, workspace,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -155,6 +158,11 @@ pub struct App {
     filtered_cache: Option<(String, usize, Vec<PackageEntry>)>,
     /// Whether a background git snapshot is currently running.
     pub git_loading: bool,
+    /// Upstream update-check results, keyed by package name. Populated on demand
+    /// (see [`App::request_update_check`]) and kept for the session.
+    pub updates: HashMap<String, crate::models::UpdateInfo>,
+    /// Whether an update check is currently running in the background.
+    pub update_loading: bool,
 }
 
 impl App {
@@ -214,6 +222,8 @@ impl App {
             tools_cache: None,
             filtered_cache: None,
             git_loading: false,
+            updates: HashMap::new(),
+            update_loading: false,
         };
         if !app.workspaces.is_empty() {
             app.active_ws = Some(0);
@@ -677,6 +687,47 @@ impl App {
         Ok(pkg.path.join("template"))
     }
 
+    /// The cached update-check result for a package, if one has been computed.
+    pub fn update_for(&self, name: &str) -> Option<&crate::models::UpdateInfo> {
+        self.updates.get(name)
+    }
+
+    /// Look up the upstream project for a package and compare versions on a
+    /// background thread. `name` defaults to the currently selected package.
+    pub fn request_update_check(&mut self, name: Option<String>) -> Result<()> {
+        if self.update_loading {
+            return Err(invalid("an update check is already running"));
+        }
+        let info = match name {
+            Some(name) => {
+                let pkg = self
+                    .packages
+                    .iter()
+                    .find(|item| item.name == name)
+                    .cloned()
+                    .ok_or_else(|| invalid(format!("package not found: {name}")))?;
+                package::parse_template(&pkg.path.join("template"))?
+            }
+            None => self.selected_template()?.2,
+        };
+        let tx = self.builds_manager.event_sender();
+        self.update_loading = true;
+        thread::spawn(move || {
+            let info = update::check(&info);
+            let _ = tx.send(UiEvent::UpdateInfo(info));
+        });
+        Ok(())
+    }
+
+    /// Open the selected package's upstream GitHub page in the system browser.
+    pub fn open_github(&mut self) -> Result<String> {
+        let info = self.selected_template()?.2;
+        let url = update::extract_github(&info)
+            .ok_or_else(|| invalid("no GitHub repository found for this package"))?;
+        open_url(&url)?;
+        Ok(format!("opened {url}"))
+    }
+
     pub fn handle_event(&mut self, event: UiEvent) {
         match event {
             UiEvent::Metrics(metrics) => {
@@ -744,6 +795,20 @@ impl App {
                 }
             }
             UiEvent::Notice { level, message } => self.notify(level, message),
+            UiEvent::UpdateInfo(info) => {
+                let name = info.name.clone();
+                let status = info.status;
+                self.updates.insert(name.clone(), info);
+                self.update_loading = false;
+                self.notify(
+                    if status == crate::models::UpdateStatus::NeedsUpdate {
+                        NoticeLevel::Warning
+                    } else {
+                        NoticeLevel::Info
+                    },
+                    format!("update check for {name}: {}", status.label()),
+                );
+            }
         }
     }
 
@@ -893,7 +958,15 @@ impl App {
         }
         if matches!(
             tokens[0].as_str(),
-            "pkg" | "template" | "deps" | "patch" | "build" | "source" | "git" | "release"
+            "pkg"
+                | "template"
+                | "deps"
+                | "patch"
+                | "build"
+                | "source"
+                | "git"
+                | "release"
+                | "update"
         ) {
             self.ensure_workspace_data();
         }
@@ -986,6 +1059,7 @@ impl App {
             "diagnose" => self.command_diagnose(&tokens),
             "git" => self.command_git(&tokens),
             "release" => self.command_release(&tokens),
+            "update" => self.command_update(&tokens),
             "view" => {
                 let screen = tokens
                     .get(1)
@@ -1532,6 +1606,27 @@ impl App {
         }
     }
 
+    fn command_update(&mut self, tokens: &[String]) -> Result<String> {
+        match tokens.get(1).map(String::as_str) {
+            Some("check") | None => {
+                let name = tokens.get(2).cloned();
+                self.request_update_check(name.clone())?;
+                self.screen = Screen::Packages;
+                Ok(format!(
+                    "checking upstream for {}...",
+                    name.unwrap_or_else(|| "selected package".into())
+                ))
+            }
+            Some("open") => {
+                self.screen = Screen::Packages;
+                self.open_github()
+            }
+            Some(other) => Err(invalid(format!(
+                "unknown update command: {other}; usage: update check [name]|open"
+            ))),
+        }
+    }
+
     /// Test-only constructor backed by an in-memory database. It never touches
     /// the user's XDG data directory.
     #[cfg(test)]
@@ -1610,6 +1705,19 @@ pub fn open_editor(editor: &str, path: &PathBuf) -> Result<()> {
     if !status.success() {
         return Err(invalid("editor exited with an error"));
     }
+    Ok(())
+}
+
+/// Open a URL with the desktop's default handler. `spawn` is used so a slow
+/// browser never blocks the TUI; a missing handler is reported to the caller.
+fn open_url(url: &str) -> Result<()> {
+    if url.is_empty() || url.contains(char::is_whitespace) {
+        return Err(invalid("refusing to open an unsafe URL"));
+    }
+    Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .map_err(|error| invalid(format!("could not open a browser: {error}")))?;
     Ok(())
 }
 

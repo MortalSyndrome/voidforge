@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.0 — 2026-12-07
+
+Upstream update detection and editor improvements:
+
+- **Micro as the default editor**: templates now open in [`micro`](https://micro-editor.github.io) out of the box; `$EDITOR` and `:editor <command>` still override it.
+- **Upstream update detection**: VoidForge discovers the GitHub project for a package from its `homepage` or `distfiles`, asks GitHub for the latest release (falling back to the newest tag), and compares it with the template version.
+- **Per-package status markers**: the Packages list shows `↑` for an available update, `=` when up to date, and `?` when the status is unknown.
+- **Upstream detail section**: the selected package shows its current and latest version, declared distfile checksums (with SHA-256 validity), homepage, GitHub link and any note.
+- **Action buttons and commands**: the Packages screen has **Check updates** and **Open GitHub** buttons; the same actions are available with the `u` key, `:update check [name]` and `:update open`.
+- Update checks run on a background thread, so the interface never blocks while a version is fetched.
+
+Quality gate: 55 unit tests and 5 integration tests pass; fmt, clippy (`-D warnings`) and the release build succeed.
+
 ## 1.0.1 — 2026-11-27
 
 Performance and responsiveness fix for large `void-packages` trees:

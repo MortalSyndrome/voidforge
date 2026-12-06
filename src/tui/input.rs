@@ -30,6 +30,8 @@ pub const PALETTE_COMMANDS: &[(&str, &str)] = &[
     ("Edit template", "template edit"),
     ("Dependency cycles", "deps cycles"),
     ("Verify distfiles", "source verify"),
+    ("Check for updates", "update check"),
+    ("Open upstream GitHub", "update open"),
     ("Git status", "git status"),
     ("Git diff", "git diff"),
     ("List releases", "release list"),
@@ -94,6 +96,14 @@ pub fn handle_key(app: &mut App, ui: &mut UiState, key: KeyEvent) -> KeyOutcome 
             app.notify(NoticeLevel::Info, "workspace data refreshed");
         }
         KeyCode::Char('e') => return edit_selected(app),
+        KeyCode::Char('u') => {
+            app.select_screen(Screen::Packages);
+            if let Err(error) = app.request_update_check(None) {
+                app.notify(NoticeLevel::Error, error.to_string());
+            } else {
+                app.notify(NoticeLevel::Info, "checking upstream for updates...");
+            }
+        }
         KeyCode::Char('v') => {
             return run_command(app, "template validate");
         }
@@ -691,6 +701,18 @@ fn button_action(app: &mut App, ui: &mut UiState, button: ButtonId) {
         }
         ButtonId::ToggleTheme => {
             if let Err(error) = app.toggle_theme() {
+                app.notify(NoticeLevel::Error, error.to_string());
+            }
+        }
+        ButtonId::CheckUpdates => {
+            if let Err(error) = app.request_update_check(None) {
+                app.notify(NoticeLevel::Error, error.to_string());
+            } else {
+                app.notify(NoticeLevel::Info, "checking upstream for updates...");
+            }
+        }
+        ButtonId::OpenGithub => {
+            if let Err(error) = app.open_github() {
                 app.notify(NoticeLevel::Error, error.to_string());
             }
         }

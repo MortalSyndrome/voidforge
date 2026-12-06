@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::models::{GitSnapshot, SystemMetrics};
+use crate::models::{GitSnapshot, SystemMetrics, UpdateInfo};
 
 #[derive(Clone, Debug)]
 pub enum NoticeLevel {
@@ -29,4 +29,5 @@ pub enum UiEvent {
         message: String,
     },
     GitSnapshot(GitSnapshot),
+    UpdateInfo(UpdateInfo),
 }

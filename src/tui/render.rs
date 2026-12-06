@@ -21,7 +21,7 @@ use ratatui::Frame;
 
 use crate::app::{App, Screen};
 use crate::events::NoticeLevel;
-use crate::models::{BuildOp, Severity};
+use crate::models::{BuildOp, PackageEntry, Severity, UpdateStatus};
 use crate::tui::input::{palette_matches, PALETTE_COMMANDS};
 use crate::tui::state::{
     ButtonId, HitId, ListSlot, Lists, LogKind, PanelId, ScrollState, TextStates, UiState,
@@ -505,28 +505,44 @@ fn render_workspaces(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState,
 
 fn render_packages(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
     let narrow = area.width < 55;
+    // Reserve a bottom row for the update action buttons.
+    let outer = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).split(area);
     let chunks = if narrow {
-        Layout::vertical([Constraint::Percentage(45), Constraint::Min(1)]).split(area)
+        Layout::vertical([Constraint::Percentage(45), Constraint::Min(1)]).split(outer[0])
     } else {
-        Layout::horizontal([Constraint::Percentage(45), Constraint::Min(1)]).split(area)
+        Layout::horizontal([Constraint::Percentage(45), Constraint::Min(1)]).split(outer[0])
     };
     let packages = app.filtered_packages();
     let items: Vec<ListItem> = packages
         .iter()
         .map(|item| {
             let version = item.version.clone().unwrap_or_else(|| "unknown".into());
-            ListItem::new(Line::from(Span::styled(
-                format!(
-                    " {:<28} {:<14} {}",
-                    truncate(&item.name, 28),
-                    truncate(&version, 14),
-                    item.description.as_deref().unwrap_or("")
+            let (marker, marker_color) = update_marker(app, &item.name);
+            ListItem::new(Line::from(vec![
+                Span::styled(marker, Style::default().fg(marker_color)),
+                Span::styled(
+                    format!(
+                        "{:<28} {:<14} {}",
+                        truncate(&item.name, 28),
+                        truncate(&version, 14),
+                        item.description.as_deref().unwrap_or("")
+                    ),
+                    Style::default().fg(theme.text),
                 ),
-                Style::default().fg(theme.text),
-            )))
+            ]))
         })
         .collect();
-    let title = format!(" srcpkgs ({}) — filter: {} ", packages.len(), app.filter);
+    let pending = if app.update_loading {
+        " · checking…"
+    } else {
+        ""
+    };
+    let title = format!(
+        " srcpkgs ({}) — filter: {}{} ",
+        packages.len(),
+        app.filter,
+        pending
+    );
     render_list_panel(
         frame,
         chunks[0],
@@ -541,13 +557,7 @@ fn render_packages(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, t
     );
 
     let detail = match app.selected_package() {
-        Some(pkg) => format!(
-            "Name            {}\nVersion         {}\nBuild style     {}\nPath            {}\n\nKeys\n  Enter template · e edit · v validate · b build\n\nCommands\n  :pkg new|duplicate|rename|open",
-            pkg.name,
-            pkg.version.unwrap_or_else(|| "unknown".into()),
-            pkg.build_style.unwrap_or_else(|| "unknown".into()),
-            pkg.path.display()
-        ),
+        Some(pkg) => package_detail_text(app, &pkg),
         None => "Next\n  Add a workspace or create a package with :pkg new <name>".into(),
     };
     render_text_panel(
@@ -559,6 +569,83 @@ fn render_packages(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, t
         &detail,
         theme,
     );
+
+    render_button_row(
+        frame,
+        outer[1],
+        ui,
+        &[
+            ("Check updates", ButtonId::CheckUpdates, !app.update_loading),
+            ("Open GitHub", ButtonId::OpenGithub, true),
+        ],
+        theme,
+    );
+}
+
+/// A short status glyph and colour for the package list, based on the cached
+/// update-check result. Packages that have not been checked get a blank marker.
+fn update_marker(app: &App, name: &str) -> (&'static str, ratatui::style::Color) {
+    use ratatui::style::Color;
+    match app.update_for(name) {
+        Some(info) if info.status == UpdateStatus::NeedsUpdate => ("↑ ", Color::Rgb(227, 179, 65)),
+        Some(info) if info.status == UpdateStatus::UpToDate => ("= ", Color::Rgb(126, 231, 135)),
+        Some(_) => ("? ", Color::Rgb(139, 152, 165)),
+        None => ("  ", Color::Rgb(139, 152, 165)),
+    }
+}
+
+fn package_detail_text(app: &App, pkg: &PackageEntry) -> String {
+    let mut text = format!(
+        "Name            {}\nVersion         {}\nBuild style     {}\nPath            {}\n",
+        pkg.name,
+        pkg.version.clone().unwrap_or_else(|| "unknown".into()),
+        pkg.build_style.clone().unwrap_or_else(|| "unknown".into()),
+        pkg.path.display()
+    );
+
+    text.push_str("\nUpstream\n");
+    match app.update_for(&pkg.name) {
+        Some(info) => {
+            text.push_str(&format!("  Status        {}\n", info.status.label()));
+            if let Some(latest) = &info.latest_version {
+                text.push_str(&format!("  Latest        {latest}\n"));
+            }
+            if let Some(home) = &info.homepage {
+                text.push_str(&format!("  Homepage      {home}\n"));
+            }
+            if let Some(github) = &info.github_url {
+                text.push_str(&format!("  GitHub        {github}\n"));
+            }
+            if info.checksums.is_empty() {
+                text.push_str("  Checksums     none declared\n");
+            } else {
+                for (index, checksum) in info.checksums.iter().enumerate() {
+                    let label = if index == 0 {
+                        "  Checksums"
+                    } else {
+                        "             "
+                    };
+                    let hash = match &checksum.hash {
+                        Some(hash) if checksum.valid => {
+                            format!("sha256 {}…", hash.chars().take(16).collect::<String>())
+                        }
+                        Some(hash) => format!("invalid ({})", truncate(hash, 20)),
+                        None => "missing".to_string(),
+                    };
+                    text.push_str(&format!("{label}     {}  {hash}\n", checksum.filename));
+                }
+            }
+            if let Some(detail) = &info.detail {
+                text.push_str(&format!("  Note          {detail}\n"));
+            }
+        }
+        None => text.push_str("  Status        not checked (press u or Check updates)\n"),
+    }
+
+    text.push_str(
+        "\nKeys\n  Enter template · e edit · v validate · b build · u check updates\n\nCommands\n  :update check [name] · :update open · :pkg new|duplicate|rename|open",
+    );
+    text
 }
 
 // ---- Package Studio (Template / Dependencies / Patches) ------------------
@@ -1197,8 +1284,8 @@ fn help_text() -> String {
     text.push_str("  Esc               close overlay or message\n\n");
     text.push_str("Actions\n");
     text.push_str("  e edit template · v validate · b build selected\n");
-    text.push_str("  x cancel build · r refresh · t theme (Settings)\n");
-    text.push_str("  : command line · / filter packages · Ctrl+K palette\n\n");
+    text.push_str("  u check upstream for updates · x cancel · r refresh\n");
+    text.push_str("  t theme (Settings) · : command · / filter · Ctrl+K palette\n\n");
     text.push_str("Mouse\n");
     text.push_str("  Wheel scrolls the panel under the pointer.\n");
     text.push_str("  Click a screen, list row, tab or button to activate it.\n\n");
@@ -1217,6 +1304,7 @@ fn help_text() -> String {
     text.push_str("  :pkg list|new|duplicate|rename|open\n");
     text.push_str("  :build <phase> [pkg] · :build cancel · :build logs <index>\n");
     text.push_str("  :source verify|download|extract|github <url>\n");
+    text.push_str("  :update check [name] · :update open\n");
     text.push_str("  :git status|diff|stage|unstage|commit|checkout|fetch|pull|push\n");
     text.push_str("  :release list|index|info <name> · :diagnose last|<id>\n");
     text

@@ -304,3 +304,50 @@ pub struct OutputPackage {
     pub size: u64,
     pub version: String,
 }
+
+/// Whether a package's template version is behind its upstream release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateStatus {
+    /// The template version is at or ahead of the latest upstream release.
+    UpToDate,
+    /// The template version is older than the latest upstream release.
+    NeedsUpdate,
+    /// The upstream version could not be determined (no GitHub link, no
+    /// releases/tags, or a network error).
+    Unknown,
+    /// The check failed with an error that should be surfaced to the user.
+    Error,
+}
+
+impl UpdateStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::UpToDate => "up to date",
+            Self::NeedsUpdate => "needs update",
+            Self::Unknown => "unknown",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// One declared distfile checksum and whether it is a well-formed SHA-256 value.
+#[derive(Clone, Debug)]
+pub struct ChecksumInfo {
+    pub filename: String,
+    pub hash: Option<String>,
+    pub valid: bool,
+}
+
+/// The result of checking one package against its upstream project.
+#[derive(Clone, Debug)]
+pub struct UpdateInfo {
+    pub name: String,
+    pub current_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub status: UpdateStatus,
+    pub homepage: Option<String>,
+    pub github_url: Option<String>,
+    pub checksums: Vec<ChecksumInfo>,
+    /// A short note explaining an `Unknown`/`Error` status.
+    pub detail: Option<String>,
+}

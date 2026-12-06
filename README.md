@@ -14,7 +14,7 @@ A native Rust terminal workspace for package development, real builds, diagnosti
 ![MIT](https://img.shields.io/badge/LICENSE-MIT-2EA043?style=flat-square)
 ![Rust](https://img.shields.io/badge/RUST-1.89%2B-2EA043?style=flat-square)
 ![Void Linux](https://img.shields.io/badge/TARGET-VOID_LINUX-2EA043?style=flat-square)
-![Version](https://img.shields.io/badge/VERSION-1.0.1-2EA043?style=flat-square)
+![Version](https://img.shields.io/badge/VERSION-1.1.0-2EA043?style=flat-square)
 
 **Rust · Ratatui · Crossterm · SQLite · xbps-src**
 
@@ -36,7 +36,7 @@ VoidForge works directly with your local `void-packages` repository. It inspects
 
 ## Project Status
 
-**Stable release · Version 1.0.1**
+**Stable release · Version 1.1.0**
 
 VoidForge has reached a complete and usable state for its current feature scope. The core package development workflow is implemented, the previously identified interface and usability problems have been addressed, and the application is ready for everyday use on its supported platform.
 
@@ -52,11 +52,25 @@ VoidForge has reached a complete and usable state for its current feature scope.
 | Build diagnostics | Complete |
 | Git integration | Complete |
 | Release archive inspection and repository indexing | Complete |
+| Upstream update detection (version, checksum, GitHub link) | Complete |
 | Mouse interaction and panel navigation | Implemented |
 | Independent scrolling and text wrapping | Implemented |
 | Startup and idle performance improvements | Implemented |
 
 **Known issues:** No outstanding issues are currently listed for the implemented feature set. This does not mean that future bugs are impossible; reports and reproducible issues are welcome.
+
+## What's New in 1.1.0
+
+This release focuses on keeping package templates current and making the editor experience smoother.
+
+- **Micro as the default editor** — templates now open in [micro](https://micro-editor.github.io) by default; `$EDITOR` and `:editor <command>` still override it.
+- **Upstream update detection** — VoidForge finds the GitHub project for a package from its `homepage` or `distfiles`, reads the latest release (falling back to the newest tag), and compares it with the template version.
+- **Per-package status markers** — `↑` means an update is available, `=` means up to date, and `?` means unknown, shown directly in the Packages list.
+- **Upstream detail panel** — current and latest version, declared checksums with SHA-256 validation, homepage, GitHub link and notes for the selected package.
+- **Action buttons and commands** — **Check updates** and **Open GitHub** buttons on the Packages screen, plus the `u` key, `:update check [name]` and `:update open`.
+- **Non-blocking checks** — version lookups run on a background thread, so the interface stays responsive while GitHub is queried.
+
+See the [changelog](CHANGELOG.md) for the complete list.
 
 ## Features
 
@@ -64,7 +78,14 @@ VoidForge has reached a complete and usable state for its current feature scope.
 - Browse, search and filter real `srcpkgs` templates.
 - Create, duplicate, rename and inspect packages.
 - View package variables and subpackage functions.
-- Validate templates and open them in an external editor.
+- Validate templates and open them in an external editor (defaults to `micro`).
+
+### Update Detection
+- Look up a package's upstream GitHub project from its `homepage` or `distfiles`.
+- Query the latest release (falling back to the newest tag) and compare it with the template version.
+- Show a per-package status marker in the list: `↑` needs update, `=` up to date, `?` unknown.
+- Display the current/latest version, checksums (and whether they are valid SHA-256), homepage and GitHub link in a dedicated section.
+- Jump straight to the upstream project with the **Open GitHub** button (or `:update open`).
 
 ### Dependency Analysis
 - Inspect `depends`, `makedepends`, `hostmakedepends` and `checkdepends`.
@@ -112,7 +133,7 @@ VoidForge has reached a complete and usable state for its current feature scope.
 
 ## Performance and Reliability
 
-The 1.0.1 release also addresses a significant startup performance problem on large `void-packages` repositories.
+The 1.1.0 release keeps the interface responsive on large `void-packages` repositories, and upstream update checks run in the background so the UI never blocks.
 
 - Git status collection runs in a background thread instead of blocking application startup.
 - Workspace scanning is deferred until the relevant screen or command needs the data.
@@ -239,6 +260,7 @@ Review and commit your changes:
 | `Esc` | Close the current overlay or message |
 | `:` | Open the command interface |
 | `/` | Filter packages |
+| `u` | Check the selected package for upstream updates |
 | `Ctrl+K` | Open the Command Palette |
 | `?` | Open help |
 | `q` | Quit |
@@ -315,6 +337,13 @@ Long lists, previews, diffs, diagnostic details and build logs maintain their ow
 :release info <name>
 ```
 
+### Updates
+
+```text
+:update check [name]
+:update open
+```
+
 ### Git
 
 ```text
@@ -343,6 +372,8 @@ Long lists, previews, diffs, diagnostic details and build logs maintain their ow
 :clear
 :quit
 ```
+
+The external editor defaults to [`micro`](https://micro-editor.github.io); override it with `:editor <command>` (or the `EDITOR` environment variable).
 
 ## Storage
 

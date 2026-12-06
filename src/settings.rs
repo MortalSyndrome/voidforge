@@ -56,7 +56,7 @@ impl Settings {
         let editor = db::get_setting(conn, "editor")?
             .filter(|value| !value.is_empty())
             .or_else(|| std::env::var("EDITOR").ok())
-            .unwrap_or_else(|| "vi".to_string());
+            .unwrap_or_else(|| "micro".to_string());
         let confirm_dangerous = db::get_setting(conn, "confirm_dangerous")?
             .map(|value| value == "true")
             .unwrap_or(true);

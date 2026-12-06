@@ -152,6 +152,8 @@ pub enum ButtonId {
     GitDiff,
     StageSelected,
     ToggleTheme,
+    CheckUpdates,
+    OpenGithub,
 }
 
 /// A screen's focus ring. `Sidebar` is always first so the mouse and keyboard
