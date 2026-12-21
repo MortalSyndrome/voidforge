@@ -129,15 +129,17 @@ fn github_api_tag(api: &str) -> Option<String> {
     None
 }
 
-/// Strip a leading `v`/`V` (common in tags) and surrounding whitespace so
-/// `v1.2.3` and `1.2.3` compare equal.
+/// Normalise a version or release tag for comparison. GitHub tags often look
+/// like `v1.2.3`, `release-1.2.3` or `project-v1.2.3`; compare the version
+/// portion that starts at the first digit. Pure text tags fall back to
+/// case-insensitive text.
 fn normalize_version(version: &str) -> String {
-    let trimmed = version.trim();
-    trimmed
-        .strip_prefix('v')
-        .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed)
-        .to_string()
+    let trimmed = version.trim().to_ascii_lowercase();
+    if let Some(first_digit) = trimmed.find(|ch: char| ch.is_ascii_digit()) {
+        trimmed[first_digit..].to_string()
+    } else {
+        trimmed
+    }
 }
 
 /// Split a version into alternating digit / non-digit chunks (`1.2.3` →
@@ -164,15 +166,37 @@ fn version_chunks(version: &str) -> Vec<String> {
     chunks
 }
 
+fn is_numeric(chunk: &str) -> bool {
+    chunk.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+}
+
+/// Drop trailing zero numeric components (`1.0.0` == `1.0` == `1`) while
+/// keeping meaningful suffixes such as `1.0-rc1` or `1.0.1`.
+fn trim_trailing_zero_chunks(mut chunks: Vec<String>) -> Vec<String> {
+    loop {
+        while chunks.last().is_some_and(|chunk| !is_numeric(chunk)) {
+            chunks.pop();
+        }
+        let is_zero = chunks
+            .last()
+            .is_some_and(|chunk| is_numeric(chunk) && chunk.chars().all(|ch| ch == '0'));
+        if is_zero {
+            chunks.pop();
+            continue;
+        }
+        break;
+    }
+    chunks
+}
+
 /// Compare two version strings numerically where possible, so `1.2.10` is
-/// newer than `1.2.9`. Non-numeric chunks fall back to lexical ordering.
+/// newer than `1.2.9` and `1.0` equals `1.0.0`. Non-numeric chunks fall back
+/// to case-insensitive lexical ordering.
 pub fn compare_versions(left: &str, right: &str) -> Ordering {
-    let left = version_chunks(&normalize_version(left));
-    let right = version_chunks(&normalize_version(right));
+    let left = trim_trailing_zero_chunks(version_chunks(&normalize_version(left)));
+    let right = trim_trailing_zero_chunks(version_chunks(&normalize_version(right)));
     for (a, b) in left.iter().zip(right.iter()) {
-        let a_digit = a.chars().next().is_some_and(|ch| ch.is_ascii_digit());
-        let b_digit = b.chars().next().is_some_and(|ch| ch.is_ascii_digit());
-        let ordering = if a_digit && b_digit {
+        let ordering = if is_numeric(a) && is_numeric(b) {
             let a_num: u128 = a.parse().unwrap_or(0);
             let b_num: u128 = b.parse().unwrap_or(0);
             a_num.cmp(&b_num)
@@ -274,7 +298,7 @@ mod tests {
 
         let from_distfile = info(&[(
             "distfiles",
-            "x.tar.gz>https://github.com/c/d/archive/x.tar.gz",
+            "https://github.com/c/d/archive/x.tar.gz>x.tar.gz",
         )]);
         assert_eq!(
             extract_github(&from_distfile).as_deref(),
@@ -301,7 +325,10 @@ mod tests {
         assert_eq!(compare_versions("1.2.9", "1.2.10"), Ordering::Less);
         assert_eq!(compare_versions("v2.0", "1.9.9"), Ordering::Greater);
         assert_eq!(compare_versions("1.2.3", "1.2.3"), Ordering::Equal);
-        assert_eq!(compare_versions("1.0", "1.0.0"), Ordering::Less);
+        assert_eq!(compare_versions("1.0", "1.0.0"), Ordering::Equal);
+        assert_eq!(compare_versions("release-1.2.3", "1.2.3"), Ordering::Equal);
+        assert_eq!(compare_versions("proj-v2.0.1", "2.0.0"), Ordering::Greater);
+        assert_eq!(compare_versions("1.2.3-rc1", "1.2.3"), Ordering::Greater);
     }
 
     #[test]

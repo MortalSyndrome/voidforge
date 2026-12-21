@@ -21,7 +21,7 @@
   </a>
 </p>
 
-**نسخه پایدار 1.1.0 · مجوز MIT · بدون وب‌سرور · بدون داده‌های شبیه‌سازی‌شده**
+**نسخه پایدار 2.0.0 · مجوز MIT · بدون وب‌سرور · بدون داده‌های شبیه‌سازی‌شده**
 
 </div>
 
@@ -81,6 +81,22 @@ VoidForge تمام این مراحل را در یک محیط کاری یکپار
 - **عملکرد بدون ایجاد مزاحمت:** تنظیمات، Indexها و تاریخچه در مسیرهای استاندارد XDG ذخیره می‌شوند. مخزن `void-packages` شما همچنان مرجع اصلی اطلاعات باقی می‌ماند.
 - **تشخیص به‌روزرسانی بالادست:** برای هر بسته، پروژه GitHub بالادست از روی `homepage` یا `distfiles` پیدا می‌شود، آخرین نسخه (Release یا Tag) با نسخه Template مقایسه می‌گردد و Checksumها همراه با اعتبار SHA-256 و پیوند GitHub نمایش داده می‌شوند.
 
+## تازه‌های نسخه ۲.۰.۰
+
+نسخهٔ ۲ نسخهٔ «ساده‌تر و جادویی‌تر» است: باگ‌های شناخته‌شدهٔ ۱.x برطرف شده، راهنمای کامل داخل برنامه قرار گرفته و پیش‌فرض‌ها، دکمه‌ها و تنظیمات ساده‌تر شده‌اند.
+
+- **راهنمای کامل داخل برنامه** — در هر صفحه‌ای `F1` یا `?` را بزنید تا راهنمای قابل‌اسکرول شامل همهٔ صفحه‌ها، کلیدها، ماوس، دستورها و گردش‌کارها باز شود.
+- **نمایش نسخهٔ در حال اجرا** — در سرصفحه، Dashboard، Settings، راهنما و با `voidforge --version` (`-V`، `version`).
+- **خط فرمان** — `voidforge --help` (`-h`، `help`) راهنما را چاپ می‌کند و آرگومان ناشناخته با پیام روشن و کد خروج ۲ رد می‌شود.
+- **پیش‌فرض ساخت** — مرحلهٔ انتخاب‌شده به‌صورت پیش‌فرض `pkg` است؛ `b` بسته می‌سازد نه Bootstrap.
+- **دکمه‌های قابل‌مشاهده** — دکمه‌های **Edit template** / **Validate template** در صفحهٔ Template و **Apply patch** / **Revert patch** در صفحهٔ Patches نمایش داده می‌شوند و با ماوس هم کار می‌کنند.
+- **تنظیمات ساده‌تر** — `:theme` (و `:theme toggle` و کلید `t` در Settings)، `:confirm [on|off]`، `:check-installed [on|off]`، `:settings` و ورودی‌های پالت فرمان برای همهٔ آن‌ها.
+- **اولویت ویرایشگر** — تنظیم ذخیره‌شده ← `$EDITOR` ← `micro` (مقادیر خالی نادیده گرفته می‌شوند)؛ `e` قالب‌ها و Patchها را ویرایش می‌کند.
+- **رفع باگ‌ها** — ترتیب `distfiles` مطابق `URL>filename`، Checksumهای `@`، استخراج `zip`/`gz`/`bz2`/`tar`، تشخیص `masterdir-<arch>`، `:patch from-git` با آرگومان فایل و بازگشت به سورس استخراج‌شده، `:release list` بازگشتی، `:release info` با Workspace فعال، `:git branch-new` که Branch را می‌سازد و عوض می‌کند، Remoteهای پیش‌فرض Fetch/Pull/Push، اصلاح `:workspace add|clone|use`، جلوگیری از نوشتن Snapshotهای کهنهٔ Git، بارگذاری تا ۵۰۰۰ خط Log و اصلاح Hit-testing و رندر TUI.
+- **کارایی** — اسکن موازی قالب‌ها، به‌روزرسانی افزایشی ردیف‌های Log، کش اسکن وابستگی‌ها و فیلتر بسته‌ها، و Refresh سبک پس از ویرایش یا Patch.
+
+فهرست کامل تغییرات در [CHANGELOG](CHANGELOG.md) موجود است.
+
 ## تازه‌های نسخه ۱.۱.۰
 
 این نسخه روی به‌روز نگه‌داشتن Templateها و روان‌تر شدن تجربهٔ ویرایش تمرکز دارد.
@@ -126,20 +142,22 @@ git clone https://github.com/void-linux/void-packages.git ~/void-packages
 در حال حاضر کانال انتشار نسخه باینری وجود ندارد؛ بنابراین نصب برنامه از طریق دریافت و ساخت کد منبع انجام می‌شود:
 
 ```sh
-git clone https://github.com/anomalogist/voidforge.git
-cd voidforge
+git clone https://github.com/MortalSyndrome/voidforge.git ~/voidforge
+cd ~/voidforge
 cargo build --release
-./target/release/voidforge
+
+mkdir -p ~/.local/bin
+ln -sf "$PWD/target/release/voidforge" ~/.local/bin/voidforge
 ```
 
-**نصب اختیاری در سطح سیستم:**
+با این کار هر بار که `cargo build --release` بزنید، همان فرمان `voidforge` نسخهٔ تازه را اجرا می‌کند. سپس بررسی کنید:
 
 ```sh
-sudo install -Dm755 target/release/voidforge /usr/local/bin/voidforge
-voidforge
+voidforge --version
+voidforge --help
 ```
 
-برای توسعه برنامه از `cargo run` استفاده کنید.
+برای اجرای مستقیم بدون نصب هم می‌توانید از `./target/release/voidforge` استفاده کنید. برای توسعه برنامه `cargo run` مناسب است.
 
 برای خروج می‌توانید از کلید `q`، کلید `Esc` در پنجره‌های محاوره‌ای یا ترکیب `Ctrl+C` استفاده کنید. اگر هنگام خروج یک Build فعال باشد، عملیات آن لغو شده و رکورد مربوط به آن در پایگاه داده با وضعیت `cancelled` علامت‌گذاری می‌شود.
 

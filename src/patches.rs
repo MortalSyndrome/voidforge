@@ -94,15 +94,27 @@ pub fn create_draft(workspace: &Workspace, package: &str, name: &str) -> Result<
 
 pub fn from_git_diff(
     workspace: &Workspace,
-    package: &str,
+    info: &TemplateInfo,
     name: &str,
-    file: &str,
+    file: Option<&str>,
 ) -> Result<PathBuf> {
-    let diff = git::diff_head(&workspace.path, Some(file))?;
+    // First try the workspace checkout (tracked edits), then the extracted
+    // source tree itself when it is its own Git checkout. The old code only
+    // looked at the workspace, where builddir/ is normally ignored, so the
+    // command appeared to do nothing on real package work.
+    let mut diff = git::diff_head(&workspace.path, file).unwrap_or_default();
     if diff.trim().is_empty() {
-        return Err(invalid("git diff is empty; nothing to save as a patch"));
+        let source = source_dir(workspace, info);
+        if source.is_dir() && git::is_repository(&source) {
+            diff = git::diff_head(&source, file).unwrap_or_default();
+        }
     }
-    let path = create_draft(workspace, package, name)?;
+    if diff.trim().is_empty() {
+        return Err(invalid(
+            "git diff is empty; stage or edit a tracked file in the workspace or extracted source, or pass a file path",
+        ));
+    }
+    let path = create_draft(workspace, &info.name(), name)?;
     fs::write(&path, diff)?;
     Ok(path)
 }
@@ -185,14 +197,66 @@ fn safe_relative(source: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 
+fn usable_masterdir(path: &Path) -> bool {
+    path.is_dir() && (path.join(".xbps_chroot_init").is_file() || path.join("builddir").is_dir())
+}
+
+/// Locate the masterdir real `xbps-src` uses. Modern void-packages keeps one
+/// per target (for example `masterdir-x86_64`), while older checkouts used a
+/// plain `masterdir`; hard-coding the old name made patch apply/revert fail on
+/// every current workspace.
+pub fn masterdir(workspace: &Workspace) -> PathBuf {
+    if let Some(value) = std::env::var_os("XBPS_MASTERDIR") {
+        let candidate = PathBuf::from(value);
+        if candidate.is_absolute() && candidate.is_dir() {
+            return candidate;
+        }
+    }
+    let base = &workspace.path;
+    let arch = std::env::consts::ARCH;
+    let mut candidates = vec![
+        base.join(format!("masterdir-{arch}")),
+        base.join("masterdir"),
+        base.join(format!("masterdir-{arch}-musl")),
+    ];
+    if let Ok(entries) = fs::read_dir(base) {
+        let mut discovered: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_dir()
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("masterdir"))
+            })
+            .collect();
+        discovered.sort();
+        candidates.extend(discovered);
+    }
+    for candidate in &candidates {
+        if usable_masterdir(candidate) {
+            return candidate.clone();
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|path| path.is_dir())
+        .unwrap_or_else(|| base.join(format!("masterdir-{arch}")))
+}
+
 pub fn source_dir(workspace: &Workspace, info: &TemplateInfo) -> PathBuf {
     let pkg = info.name();
     let version = info.get("version").unwrap_or("unknown");
-    workspace
-        .path
-        .join("masterdir")
-        .join("builddir")
-        .join(format!("{pkg}-{version}"))
+    let default_name = format!("{pkg}-{version}");
+    let wrksrc = info
+        .get("wrksrc")
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty() && !value.contains('/') && *value != ".." && *value != "."
+        })
+        .unwrap_or(&default_name);
+    masterdir(workspace).join("builddir").join(wrksrc)
 }
 
 fn run_patch(source: &Path, content: &str, reverse: bool) -> Result<String> {
@@ -247,8 +311,9 @@ pub fn apply(
     let source = source_dir(workspace, info);
     if !source.is_dir() {
         return Err(invalid(format!(
-            "source directory not found: {}",
-            source.display()
+            "source directory not found: {} (run the fetch/extract/patch phases first, or let the xbps-src patch phase apply srcpkgs/{}/patches automatically)",
+            source.display(),
+            info.name()
         )));
     }
     // Snapshot every file the patch can touch before starting. `patch` is not
@@ -329,6 +394,41 @@ mod tests {
             Some("src/main.c".into())
         );
         assert_eq!(header_path("+++ /dev/null", "+++ "), None);
+    }
+
+    #[test]
+    fn finds_versioned_masterdir_for_patch_application() {
+        let base = std::env::temp_dir().join(format!("vf-patch-master-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let workspace_path = base.join("void-packages");
+        let master = workspace_path.join(format!("masterdir-{}", std::env::consts::ARCH));
+        fs::create_dir_all(master.join("builddir")).unwrap();
+        fs::write(master.join(".xbps_chroot_init"), "x86_64").unwrap();
+        // A legacy masterdir without the init marker must not win.
+        fs::create_dir_all(workspace_path.join("masterdir/builddir")).unwrap();
+        let workspace = Workspace {
+            id: 0,
+            name: "w".into(),
+            path: workspace_path,
+            branch: String::new(),
+            remotes: vec![],
+            valid: true,
+            created_at: String::new(),
+        };
+        let info = TemplateInfo {
+            vars: std::collections::HashMap::from([
+                ("pkgname".into(), "demo".into()),
+                ("version".into(), "1.2.3".into()),
+            ]),
+            ..Default::default()
+        };
+        let resolved = source_dir(&workspace, &info);
+        assert_eq!(
+            resolved,
+            master.join("builddir").join("demo-1.2.3"),
+            "expected the initialized versioned masterdir"
+        );
+        fs::remove_dir_all(&base).ok();
     }
 
     #[test]

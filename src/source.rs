@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use sha2::{Digest, Sha256};
 
@@ -17,24 +17,44 @@ pub struct Distfile {
     pub expected: Option<String>,
 }
 
+fn filename_from_url(url: &str) -> String {
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .trim_end_matches('/');
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if name.is_empty() {
+        "source".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Void templates declare renamed distfiles as `URL>filename` (the upstream
+/// URL first, then the local filename after `>`). Plain URLs use the last path
+/// component as the filename.
 pub fn distfiles(info: &TemplateInfo) -> Vec<Distfile> {
     let checksums: Vec<String> = info.list("checksum");
     info.list("distfiles")
         .into_iter()
         .enumerate()
         .map(|(index, token)| {
-            let (filename, url) = match token.split_once('>') {
-                Some((name, url)) => (name.to_string(), url.to_string()),
+            let (url, filename) = match token.rsplit_once('>') {
+                Some((url, name)) => {
+                    let url = url.trim().to_string();
+                    let name = name.trim();
+                    let filename = if name.is_empty() || name.contains('/') || name.contains('\\') {
+                        filename_from_url(&url)
+                    } else {
+                        name.to_string()
+                    };
+                    (url, filename)
+                }
                 None => {
-                    let name = token
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(&token)
-                        .split('?')
-                        .next()
-                        .unwrap_or(&token)
-                        .to_string();
-                    (name, token)
+                    let url = token.trim().to_string();
+                    let filename = filename_from_url(&url);
+                    (url, filename)
                 }
             };
             Distfile {
@@ -188,14 +208,72 @@ pub fn verify(workspace: &Path, info: &TemplateInfo) -> Vec<(Distfile, Option<St
     distfiles(info)
         .into_iter()
         .map(|item| {
-            let actual = find_file(&directory, &item.filename).and_then(|path| sha256(&path).ok());
+            let actual = find_file(&directory, &item.filename).and_then(|path| {
+                let expected = item.expected.as_deref()?;
+                if expected.starts_with('@') {
+                    archive_contents_sha256(&path, &item.filename)
+                } else {
+                    sha256(&path).ok()
+                }
+            });
             let matches = match (&item.expected, &actual) {
-                (Some(expected), Some(actual)) => expected.eq_ignore_ascii_case(actual),
+                (Some(expected), Some(actual)) => {
+                    let expected = expected.strip_prefix('@').unwrap_or(expected);
+                    expected.eq_ignore_ascii_case(actual)
+                }
                 _ => false,
             };
             (item, actual, matches)
         })
         .collect()
+}
+
+/// Stream an extractor's stdout into SHA-256. Void's `@checksum` hashes the
+/// decompressed archive contents (the same pipeline as xbps-src's fetch hook).
+fn archive_contents_sha256(path: &Path, filename: &str) -> Option<String> {
+    let lower = filename.to_ascii_lowercase();
+    let mut command = if lower.ends_with(".zip") {
+        let mut cmd = Command::new("unzip");
+        cmd.arg("-p").arg(path);
+        cmd
+    } else if lower.ends_with(".gz") && !lower.ends_with(".tar.gz") && !lower.ends_with(".tgz") {
+        let mut cmd = Command::new("gzip");
+        cmd.arg("-dc").arg(path);
+        cmd
+    } else if lower.ends_with(".bz2") && !lower.ends_with(".tar.bz2") && !lower.ends_with(".tbz") {
+        let mut cmd = Command::new("bzip2");
+        cmd.arg("-dc").arg(path);
+        cmd
+    } else if lower.ends_with(".patch") || lower.ends_with(".diff") || lower.ends_with(".txt") {
+        return sha256(path).ok();
+    } else {
+        let mut cmd = Command::new("tar");
+        cmd.arg("-xO").arg("-f").arg(path);
+        cmd
+    };
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = stdout.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
 }
 
 pub fn extract(workspace: &Path, info: &TemplateInfo, filename: &str) -> Result<PathBuf> {
@@ -205,15 +283,24 @@ pub fn extract(workspace: &Path, info: &TemplateInfo, filename: &str) -> Result<
         .ok_or_else(|| invalid(format!("archive not found: {filename}")))?;
     let target = directory.join("extracted");
     std::fs::create_dir_all(&target)?;
-    let output = Command::new("tar")
-        .arg("-xf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(&target)
-        .output()?;
+    let is_zip = filename.to_ascii_lowercase().ends_with(".zip");
+    let mut command = if is_zip {
+        let mut cmd = Command::new("unzip");
+        cmd.args(["-q", "-o"]).arg(&archive).arg("-d").arg(&target);
+        cmd
+    } else {
+        let mut cmd = Command::new("tar");
+        cmd.arg("-xf").arg(&archive).arg("-C").arg(&target);
+        cmd
+    };
+    let output = command.output()?;
     if !output.status.success() {
         return Err(Error::Command {
-            cmd: format!("tar -xf {}", archive.display()),
+            cmd: if is_zip {
+                format!("unzip -o {}", archive.display())
+            } else {
+                format!("tar -xf {}", archive.display())
+            },
             message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             code: output.status.code(),
         });
@@ -291,19 +378,37 @@ mod tests {
     }
 
     #[test]
-    fn parses_named_distfile() {
+    fn parses_renamed_distfile_url_then_filename() {
         let info = TemplateInfo {
             vars: HashMap::from([
                 (
                     "distfiles".into(),
-                    "foo.tar.gz>https://example.com/foo.tar.gz".into(),
+                    "https://example.com/archive/v1.0.tar.gz>renamed-1.0.tar.gz".into(),
                 ),
                 ("checksum".into(), "abc".into()),
             ]),
             ..Default::default()
         };
         let files = distfiles(&info);
-        assert_eq!(files[0].filename, "foo.tar.gz");
+        assert_eq!(files[0].filename, "renamed-1.0.tar.gz");
+        assert_eq!(files[0].url, "https://example.com/archive/v1.0.tar.gz");
         assert_eq!(files[0].expected.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn derives_filename_from_plain_url() {
+        let info = TemplateInfo {
+            vars: HashMap::from([(
+                "distfiles".into(),
+                "https://example.com/releases/foo-1.2.tar.xz?download=1".into(),
+            )]),
+            ..Default::default()
+        };
+        let files = distfiles(&info);
+        assert_eq!(files[0].filename, "foo-1.2.tar.xz");
+        assert_eq!(
+            files[0].url,
+            "https://example.com/releases/foo-1.2.tar.xz?download=1"
+        );
     }
 }

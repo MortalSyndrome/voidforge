@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -89,7 +89,6 @@ pub enum Action {
     ApplyPatch { patch: PathBuf, reverse: bool },
     GitPull { remote: String, branch: String },
     GitPush { remote: String, branch: String },
-    IndexRepository,
     CleanBuild(String),
     Quit,
 }
@@ -127,10 +126,12 @@ pub struct App {
     pub build_index: usize,
     pub build_op_index: usize,
     pub build_logs: Vec<String>,
-    /// Incremented whenever `build_logs` is replaced or appended to. The UI
-    /// uses this to append wrapped rows incrementally instead of re-wrapping
-    /// the whole log on every frame.
+    /// Incremented whenever `build_logs` is appended to. The UI uses this to
+    /// append wrapped rows incrementally instead of re-wrapping the whole log.
     pub build_log_revision: u64,
+    /// Incremented whenever `build_logs` is replaced wholesale (start, clear,
+    /// load from disk, or ring-buffer trim) so the UI knows to rewrap.
+    pub build_log_epoch: u64,
     /// When the active build started, for the live elapsed-time indicator.
     pub build_started: Option<std::time::Instant>,
     pub git: GitSnapshot,
@@ -158,6 +159,12 @@ pub struct App {
     filtered_cache: Option<(String, usize, Vec<PackageEntry>)>,
     /// Whether a background git snapshot is currently running.
     pub git_loading: bool,
+    /// Monotonic id of the latest git snapshot request so stale results from a
+    /// previous workspace or older request are ignored.
+    git_request: u64,
+    /// Cached repository package names, keyed by workspace path, so dependency
+    /// checks do not rescan `srcpkgs` on every selection change.
+    repo_cache: Option<(PathBuf, HashSet<String>)>,
     /// Upstream update-check results, keyed by package name. Populated on demand
     /// (see [`App::request_update_check`]) and kept for the session.
     pub updates: HashMap<String, crate::models::UpdateInfo>,
@@ -199,9 +206,10 @@ impl App {
             patch_index: 0,
             builds: Vec::new(),
             build_index: 0,
-            build_op_index: 0,
+            build_op_index: BuildOp::default_index(),
             build_logs: Vec::new(),
             build_log_revision: 0,
+            build_log_epoch: 0,
             build_started: None,
             git: GitSnapshot::default(),
             git_index: 0,
@@ -222,6 +230,8 @@ impl App {
             tools_cache: None,
             filtered_cache: None,
             git_loading: false,
+            git_request: 0,
+            repo_cache: None,
             updates: HashMap::new(),
             update_loading: false,
         };
@@ -326,6 +336,8 @@ impl App {
     /// tree. This is the expensive part (thousands of templates plus git),
     /// so navigation keys must never call it.
     fn rescan_workspace_data(&mut self) {
+        self.template_cache = None;
+        self.repo_cache = None;
         if let Some(ws) = self.active_workspace().cloned() {
             match package::scan(&ws) {
                 Ok(packages) => self.packages = packages,
@@ -357,19 +369,26 @@ impl App {
     }
 
     /// Spawn a background thread to collect git data without blocking the UI.
+    /// Each request has an id; only the newest result for the active workspace
+    /// is applied, so switching workspaces or refreshing can never resurrect
+    /// stale data.
     fn spawn_git_snapshot(&mut self) {
-        if self.git_loading {
-            return;
-        }
         let Some(ws) = self.active_workspace().cloned() else {
             self.git = GitSnapshot::default();
+            self.git_loading = false;
             return;
         };
+        self.git_request += 1;
+        let request = self.git_request;
         self.git_loading = true;
         let tx = self.builds_manager.event_sender();
         thread::spawn(move || {
             let snapshot = git::snapshot(&ws.path).unwrap_or_default();
-            let _ = tx.send(UiEvent::GitSnapshot(snapshot));
+            let _ = tx.send(UiEvent::GitSnapshot {
+                workspace_id: ws.id,
+                request,
+                snapshot,
+            });
         });
     }
 
@@ -410,8 +429,18 @@ impl App {
                     self.diagnostic_index = 0;
                 }
                 if let Some(info) = &self.template {
-                    self.dependencies = deps::for_package(&ws, info, self.settings.check_installed)
-                        .unwrap_or_default();
+                    let cache_valid = self
+                        .repo_cache
+                        .as_ref()
+                        .is_some_and(|(path, _)| *path == ws.path);
+                    if !cache_valid {
+                        let names = deps::repository_names(&ws);
+                        self.repo_cache = Some((ws.path.clone(), names));
+                    }
+                    let repo = &self.repo_cache.as_ref().expect("cache just populated").1;
+                    self.dependencies =
+                        deps::for_package_with_repo(info, self.settings.check_installed, repo)
+                            .unwrap_or_default();
                 } else {
                     self.dependencies.clear();
                 }
@@ -487,10 +516,37 @@ impl App {
         self.active_ws = Some(index);
         self.package_index = 0;
         self.filtered_cache = None;
+        self.template_cache = None;
+        self.repo_cache = None;
+        self.git = GitSnapshot::default();
+        self.git_loading = false;
         // Switching repository is the only case that needs a deep rescan.
         self.rescan_workspace_data();
         self.refresh_selection();
         self.spawn_git_snapshot();
+    }
+
+    /// Reload workspaces from the database, optionally selecting one by id,
+    /// and rebuild everything that depends on the active workspace.
+    fn reload_workspaces_selecting(&mut self, select_id: Option<i64>) {
+        self.workspaces = db::workspaces(self.database.conn()).unwrap_or_default();
+        if let Some(id) = select_id {
+            if let Some(index) = self.workspaces.iter().position(|item| item.id == id) {
+                self.active_ws = Some(index);
+            }
+        }
+        if self.workspaces.is_empty() {
+            self.active_ws = None;
+        } else {
+            self.active_ws = Some(self.active_ws.unwrap_or(0).min(self.workspaces.len() - 1));
+        }
+        self.package_index = 0;
+        self.filtered_cache = None;
+        self.template_cache = None;
+        self.repo_cache = None;
+        self.git = GitSnapshot::default();
+        self.git_loading = false;
+        self.refresh_all();
     }
 
     pub fn move_package(&mut self, delta: isize) {
@@ -595,6 +651,7 @@ impl App {
     pub fn clear_build_logs(&mut self) {
         self.build_logs.clear();
         self.build_log_revision += 1;
+        self.build_log_epoch += 1;
     }
 
     pub fn load_build_log(&mut self, index: usize) -> Result<()> {
@@ -616,7 +673,28 @@ impl App {
             .rev()
             .collect();
         self.build_log_revision += 1;
+        self.build_log_epoch += 1;
         Ok(())
+    }
+
+    /// Force the next refresh to re-read the selected template from disk and
+    /// update its package-list row. Used after closing the external editor.
+    pub fn reload_selected_template(&mut self) {
+        self.template_cache = None;
+        self.findings.clear();
+        self.diagnostic_index = 0;
+        if let Some(pkg) = self.selected_package() {
+            if let Ok(info) = package::parse_template(&pkg.path.join("template")) {
+                if let Some(entry) = self.packages.iter_mut().find(|item| item.path == pkg.path) {
+                    entry.version = info.get("version").map(str::to_string);
+                    entry.description = info.get("short_desc").map(str::to_string);
+                    entry.build_style = info.get("build_style").map(str::to_string);
+                }
+            }
+        }
+        self.filtered_cache = None;
+        self.refresh_selection();
+        self.spawn_git_snapshot();
     }
 
     pub fn cancel_active_build(&mut self) -> Result<()> {
@@ -653,13 +731,33 @@ impl App {
     /// Single exit path shared by `q`, `:quit` and `Ctrl+C`.
     pub fn request_quit(&mut self) {
         if self.builds_manager.active() > 0 {
-            self.confirm(
-                "Quit with active build?",
-                "The running xbps-src process will be terminated.",
-                Action::Quit,
-            );
+            if self.settings.confirm_dangerous {
+                self.confirm(
+                    "Quit with active build?",
+                    "The running xbps-src process will be terminated.",
+                    Action::Quit,
+                );
+            } else {
+                let _ = self.apply_action(Action::Quit);
+            }
         } else {
             self.running = false;
+        }
+    }
+
+    /// Run an action immediately when confirmations are disabled, otherwise
+    /// open the confirmation dialog for it.
+    fn confirm_or_apply(
+        &mut self,
+        title: &str,
+        detail: impl Into<String>,
+        action: Action,
+    ) -> Result<String> {
+        if self.settings.confirm_dangerous {
+            self.confirm(title, detail, action);
+            Ok("confirmation required".into())
+        } else {
+            self.apply_action(action)
         }
     }
 
@@ -733,9 +831,16 @@ impl App {
             UiEvent::Metrics(metrics) => {
                 self.set_metrics(metrics);
             }
-            UiEvent::GitSnapshot(snapshot) => {
-                self.git = snapshot;
-                self.git_loading = false;
+            UiEvent::GitSnapshot {
+                workspace_id,
+                request,
+                snapshot,
+            } => {
+                let active_id = self.active_workspace().map(|ws| ws.id);
+                if active_id == Some(workspace_id) && request == self.git_request {
+                    self.git = snapshot;
+                    self.git_loading = false;
+                }
             }
             UiEvent::BuildLog { build_id, line } => {
                 if self.active_build_id == Some(build_id) {
@@ -746,6 +851,7 @@ impl App {
                     if self.build_logs.len() > 5000 {
                         let excess = self.build_logs.len() - 5000;
                         self.build_logs.drain(..excess);
+                        self.build_log_epoch += 1;
                     }
                 }
             }
@@ -851,6 +957,7 @@ impl App {
             path.display()
         )];
         self.build_log_revision += 1;
+        self.build_log_epoch += 1;
         self.screen = Screen::BuildCenter;
         self.notify(
             NoticeLevel::Info,
@@ -862,9 +969,12 @@ impl App {
     pub(crate) fn apply_action(&mut self, action: Action) -> Result<String> {
         match action {
             Action::RemoveWorkspace(id) => {
+                let active_id = self.active_workspace().map(|ws| ws.id);
                 workspace::remove(self.database.conn(), id)?;
-                self.active_ws = None;
-                self.refresh_all();
+                if active_id == Some(id) {
+                    self.active_ws = None;
+                }
+                self.reload_workspaces_selecting(None);
                 Ok("workspace removed from database (files were not touched)".into())
             }
             Action::RenamePackage(old, new) => {
@@ -875,13 +985,15 @@ impl App {
             }
             Action::RemovePatch(path) => {
                 patches::remove(&path)?;
-                self.refresh_all();
+                self.refresh_selection();
+                self.spawn_git_snapshot();
                 Ok("patch removed".into())
             }
             Action::ApplyPatch { patch, reverse } => {
                 let (ws, _, info) = self.selected_template()?;
                 let backups = patches::apply(&ws, &info, &patch, reverse)?;
                 self.refresh_selection();
+                self.spawn_git_snapshot();
                 let verb = if reverse { "reverted" } else { "applied" };
                 if backups.is_empty() {
                     Ok(format!(
@@ -926,11 +1038,6 @@ impl App {
                     "pushed {remote}/{branch}: {}",
                     output.lines().next().unwrap_or("ok")
                 ))
-            }
-            Action::IndexRepository => {
-                let ws = self.workspace_mut()?;
-                let output = release::index(&ws)?;
-                Ok(format!("repository indexed: {output}"))
             }
             Action::CleanBuild(name) => {
                 // start_build already notifies; a second notice would be noise.
@@ -994,13 +1101,41 @@ impl App {
                 self.refresh_selection();
                 Ok(format!("filter: {}", self.filter))
             }
-            "theme" => {
-                let value = tokens.get(1).map(String::as_str).unwrap_or("dark");
-                let theme = ThemeName::parse_checked(value)
-                    .ok_or_else(|| invalid("theme must be dark or light"))?;
-                self.settings.theme = theme;
+            "theme" => match tokens.get(1).map(String::as_str) {
+                None | Some("toggle") => {
+                    self.toggle_theme()?;
+                    Ok(format!("theme toggled to {}", self.settings.theme.as_str()))
+                }
+                Some(value) => {
+                    let theme = ThemeName::parse_checked(value)
+                        .ok_or_else(|| invalid("theme must be dark, light or toggle"))?;
+                    self.settings.theme = theme;
+                    self.settings.save(self.database.conn())?;
+                    Ok(format!("theme set to {}", theme.as_str()))
+                }
+            },
+            "confirm" => {
+                let value = parse_switch(tokens.get(1), self.settings.confirm_dangerous)?;
+                self.settings.confirm_dangerous = value;
                 self.settings.save(self.database.conn())?;
-                Ok(format!("theme set to {}", theme.as_str()))
+                Ok(format!(
+                    "dangerous-action confirmations {}",
+                    if value { "enabled" } else { "disabled" }
+                ))
+            }
+            "check-installed" => {
+                let value = parse_switch(tokens.get(1), self.settings.check_installed)?;
+                self.settings.check_installed = value;
+                self.settings.save(self.database.conn())?;
+                self.refresh_selection();
+                Ok(format!(
+                    "installed-package checks {}",
+                    if value { "enabled" } else { "disabled" }
+                ))
+            }
+            "settings" => {
+                self.switch_screen(Screen::Settings);
+                Ok("settings opened".into())
             }
             "jobs" => {
                 let jobs: usize = tokens
@@ -1079,9 +1214,7 @@ impl App {
                     .get(2)
                     .ok_or_else(|| invalid("usage: workspace add <path>"))?;
                 let ws = workspace::add(self.database.conn(), path)?;
-                self.active_ws = Some(self.workspaces.len());
-                self.refresh_all();
-                self.active_ws = self.workspaces.iter().position(|item| item.id == ws.id);
+                self.reload_workspaces_selecting(Some(ws.id));
                 Ok(format!("workspace {} added (valid={})", ws.name, ws.valid))
             }
             Some("clone") => {
@@ -1090,9 +1223,7 @@ impl App {
                     .ok_or_else(|| invalid("usage: workspace clone <url> [name]"))?;
                 let ws =
                     workspace::clone(self.database.conn(), url, tokens.get(3).map(String::as_str))?;
-                self.active_ws = Some(self.workspaces.len());
-                self.refresh_all();
-                self.active_ws = self.workspaces.iter().position(|item| item.id == ws.id);
+                self.reload_workspaces_selecting(Some(ws.id));
                 Ok(format!("cloned into {}", ws.path.display()))
             }
             Some("use") => {
@@ -1104,10 +1235,11 @@ impl App {
                     .iter()
                     .position(|item| item.name == *name || item.path.to_string_lossy() == *name)
                     .ok_or_else(|| invalid("workspace not found"))?;
-                self.active_ws = Some(index);
-                self.package_index = 0;
-                self.refresh_all();
-                Ok(format!("active workspace: {}", self.workspaces[index].name))
+                let label = self.workspaces[index].name.clone();
+                if self.active_ws != Some(index) {
+                    self.select_workspace(index);
+                }
+                Ok(format!("active workspace: {label}"))
             }
             Some("remove") => {
                 let name = tokens
@@ -1119,12 +1251,11 @@ impl App {
                     .find(|item| item.name == *name)
                     .cloned()
                     .ok_or_else(|| invalid("workspace not found"))?;
-                self.confirm(
+                self.confirm_or_apply(
                     "Remove workspace?",
                     "Only the database entry is removed; repository files stay on disk.",
                     Action::RemoveWorkspace(ws.id),
-                );
-                Ok("confirmation required".into())
+                )
             }
             Some("validate") => {
                 let ws = self.workspace_mut()?;
@@ -1185,12 +1316,11 @@ impl App {
                 let target = tokens
                     .get(3)
                     .ok_or_else(|| invalid("usage: pkg rename <old> <new>"))?;
-                self.confirm(
+                self.confirm_or_apply(
                     "Rename package?",
                     format!("{source} -> {target}; the directory will be moved on disk."),
                     Action::RenamePackage(source.clone(), target.clone()),
-                );
-                Ok("confirmation required".into())
+                )
             }
             Some("open") => {
                 let name = tokens
@@ -1201,9 +1331,8 @@ impl App {
                     .iter()
                     .position(|item| item.name == *name)
                     .ok_or_else(|| invalid("package not found"))?;
-                self.package_index = index;
-                self.screen = Screen::Template;
-                self.refresh_all();
+                self.select_package(index);
+                self.switch_screen(Screen::Template);
                 Ok(format!("opened {name}"))
             }
             _ => Err(invalid("usage: pkg list|new|duplicate|rename|open")),
@@ -1250,19 +1379,19 @@ impl App {
                     .get(2)
                     .ok_or_else(|| invalid("usage: patch new <name>.patch"))?;
                 let path = patches::create_draft(&ws, &pkg.name, name)?;
-                self.refresh_all();
+                self.refresh_selection();
+                self.spawn_git_snapshot();
                 Ok(format!("draft created: {}", path.display()))
             }
             Some("from-git") => {
-                let (ws, pkg, _) = self.selected_template()?;
+                let (ws, _, info) = self.selected_template()?;
                 let name = tokens
                     .get(2)
-                    .ok_or_else(|| invalid("usage: patch from-git <name>.patch <file>"))?;
-                let file = tokens
-                    .get(3)
-                    .ok_or_else(|| invalid("usage: patch from-git <name>.patch <file>"))?;
-                let path = patches::from_git_diff(&ws, &pkg.name, name, file)?;
-                self.refresh_all();
+                    .ok_or_else(|| invalid("usage: patch from-git <name>.patch [file]"))?;
+                let file = tokens.get(3).map(String::as_str);
+                let path = patches::from_git_diff(&ws, &info, name, file)?;
+                self.refresh_selection();
+                self.spawn_git_snapshot();
                 Ok(format!("patch written: {}", path.display()))
             }
             Some("apply") | Some("revert") => {
@@ -1279,7 +1408,7 @@ impl App {
                 if !patch.is_file() {
                     return Err(invalid("patch not found"));
                 }
-                self.confirm(
+                self.confirm_or_apply(
                     if reverse {
                         "Revert patch?"
                     } else {
@@ -1287,8 +1416,7 @@ impl App {
                     },
                     "Backups of affected files will be created before modification.",
                     Action::ApplyPatch { patch, reverse },
-                );
-                Ok("confirmation required".into())
+                )
             }
             Some("remove") => {
                 let patch_name = tokens
@@ -1300,12 +1428,11 @@ impl App {
                     .ok_or_else(|| invalid("no package"))?
                     .name;
                 let patch = patches::patch_path(&ws, &package_name, patch_name)?;
-                self.confirm(
+                self.confirm_or_apply(
                     "Remove patch?",
                     "The patch file will be deleted from srcpkgs.",
                     Action::RemovePatch(patch),
-                );
-                Ok("confirmation required".into())
+                )
             }
             _ => Err(invalid(
                 "usage: patch list|new|from-git|apply|revert|remove",
@@ -1324,24 +1451,7 @@ impl App {
             }
             Some("logs") => {
                 let index = parse_index(tokens, 0)?;
-                let build = self
-                    .builds
-                    .get(index)
-                    .cloned()
-                    .ok_or_else(|| invalid("build record not found"))?;
-                let path = build
-                    .log_path
-                    .ok_or_else(|| invalid("this build has no log"))?;
-                self.build_logs = std::fs::read_to_string(path)?
-                    .lines()
-                    .rev()
-                    .take(400)
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                self.build_log_revision += 1;
+                self.load_build_log(index)?;
                 self.screen = Screen::BuildCenter;
                 Ok(format!("loaded {} log lines", self.build_logs.len()))
             }
@@ -1354,12 +1464,11 @@ impl App {
                     .or_else(|| self.selected_package().map(|item| item.name))
                     .ok_or_else(|| invalid("no package selected"))?;
                 if build_op == BuildOp::Clean {
-                    self.confirm(
+                    return self.confirm_or_apply(
                         "Clean package build directory?",
                         format!("xbps-src clean {package_name} removes build artifacts."),
                         Action::CleanBuild(package_name),
                     );
-                    return Ok("confirmation required".into());
                 }
                 self.start_build(&package_name, build_op)?;
                 Ok("build started".into())
@@ -1464,12 +1573,6 @@ impl App {
     fn command_git(&mut self, tokens: &[String]) -> Result<String> {
         self.ensure_workspace_data();
         let ws = self.workspace_mut()?;
-        let remote = tokens.get(2).cloned().unwrap_or_else(|| {
-            ws.remotes
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "origin".into())
-        });
         match tokens.get(1).map(String::as_str) {
             Some("status") => {
                 self.spawn_git_snapshot();
@@ -1488,7 +1591,7 @@ impl App {
                     .get(2)
                     .ok_or_else(|| invalid("usage: git stage <path>"))?;
                 git::stage(&ws.path, path)?;
-                self.refresh_all();
+                self.spawn_git_snapshot();
                 Ok(format!("staged {path}"))
             }
             Some("unstage") => {
@@ -1496,7 +1599,7 @@ impl App {
                     .get(2)
                     .ok_or_else(|| invalid("usage: git unstage <path>"))?;
                 git::unstage(&ws.path, path)?;
-                self.refresh_all();
+                self.spawn_git_snapshot();
                 Ok(format!("unstaged {path}"))
             }
             Some("commit") => {
@@ -1509,7 +1612,7 @@ impl App {
                     &message,
                     "success",
                 )?;
-                self.refresh_all();
+                self.spawn_git_snapshot();
                 Ok(output
                     .lines()
                     .next()
@@ -1530,10 +1633,27 @@ impl App {
                     .get(2)
                     .ok_or_else(|| invalid("usage: git branch-new <name>"))?;
                 git::create_branch(&ws.path, branch)?;
-                Ok(format!("created branch {branch}"))
+                if let Ok(updated) = workspace::refresh(self.database.conn(), &ws) {
+                    if let Some(index) = self.workspaces.iter().position(|item| item.id == ws.id) {
+                        self.workspaces[index] = updated;
+                    }
+                }
+                self.spawn_git_snapshot();
+                Ok(format!("created and switched to branch {branch}"))
             }
             Some("fetch") => {
+                let remote = tokens.get(2).cloned().unwrap_or_else(|| {
+                    default_fetch_remote(&ws, &self.git.branch)
+                });
                 let output = git::fetch(&ws.path, &remote)?;
+                db::record_git(
+                    self.database.conn(),
+                    Some(ws.id),
+                    "fetch",
+                    &remote,
+                    "success",
+                )?;
+                self.spawn_git_snapshot();
                 Ok(format!(
                     "fetched {remote}: {}",
                     output.lines().next().unwrap_or("ok")
@@ -1543,35 +1663,41 @@ impl App {
                 let branch = tokens
                     .get(3)
                     .cloned()
-                    .unwrap_or_else(|| self.git.branch.clone());
-                if branch == "detached" {
+                    .unwrap_or_else(|| current_branch_or(&ws, &self.git.branch));
+                if branch == "detached" || branch.is_empty() {
                     return Err(invalid("check out a branch before pulling"));
                 }
-                self.confirm(
+                let remote = tokens
+                    .get(2)
+                    .cloned()
+                    .unwrap_or_else(|| default_fetch_remote(&ws, &branch));
+                self.confirm_or_apply(
                     "Pull from remote?",
-                    format!("Fast-forward pull from {remote}/{branch}"),
+                    format!("Fetch and merge {remote}/{branch} into the current branch."),
                     Action::GitPull { remote, branch },
-                );
-                Ok("confirmation required".into())
+                )
             }
             Some("push") => {
                 let branch = tokens
                     .get(3)
                     .cloned()
-                    .unwrap_or_else(|| self.git.branch.clone());
-                if branch == "detached" {
+                    .unwrap_or_else(|| current_branch_or(&ws, &self.git.branch));
+                if branch == "detached" || branch.is_empty() {
                     return Err(invalid("check out a branch before pushing"));
                 }
-                self.confirm(
+                let remote = tokens
+                    .get(2)
+                    .cloned()
+                    .unwrap_or_else(|| default_push_remote(&ws, &branch));
+                self.confirm_or_apply(
                     "Push to remote?",
                     format!("This will update {remote}/{branch} externally."),
                     Action::GitPush { remote, branch },
-                );
-                Ok("confirmation required".into())
+                )
             }
             Some("tag") => Ok(git::tags(&ws.path)?.join(" | ")),
             _ => Err(invalid(
-                "usage: git status|diff|stage|unstage|commit|branch|checkout|fetch|pull|push|tag",
+                "usage: git status|diff|stage|unstage|commit|branch|checkout|branch-new|fetch|pull|push|tag",
             )),
         }
     }
@@ -1587,19 +1713,16 @@ impl App {
                 ))
             }
             Some("index") => {
-                self.confirm(
-                    "Index local repository?",
-                    "xbps-rindex -a will update the repository index in hostdir/binpkgs.",
-                    Action::IndexRepository,
-                );
-                Ok("confirmation required".into())
+                let ws = self.workspace_mut()?;
+                let output = release::index(&ws)?;
+                Ok(format!("repository indexed: {output}"))
             }
             Some("info") => {
                 let ws = self.workspace_mut()?;
                 let name = tokens
                     .get(2)
                     .ok_or_else(|| invalid("usage: release info <name>"))?;
-                let info = release::metadata(&release::output_dir(&ws), name)?;
+                let info = release::metadata(&ws, name)?;
                 Ok(info)
             }
             _ => Err(invalid("usage: release list|index|info")),
@@ -1654,6 +1777,66 @@ fn screen_from_name(name: &str) -> Option<Screen> {
         "settings" => Some(Screen::Settings),
         _ => None,
     }
+}
+
+fn parse_switch(value: Option<&String>, current: bool) -> Result<bool> {
+    match value.map(String::as_str) {
+        None => Ok(!current),
+        Some(raw)
+            if raw.eq_ignore_ascii_case("on") || raw.eq_ignore_ascii_case("true") || raw == "1" =>
+        {
+            Ok(true)
+        }
+        Some(raw)
+            if raw.eq_ignore_ascii_case("off")
+                || raw.eq_ignore_ascii_case("false")
+                || raw == "0" =>
+        {
+            Ok(false)
+        }
+        Some(_) => Err(invalid("expected on or off")),
+    }
+}
+
+fn current_branch_or(workspace: &Workspace, fallback: &str) -> String {
+    git::current_branch(&workspace.path).unwrap_or_else(|_| fallback.to_string())
+}
+
+fn default_fetch_remote(workspace: &Workspace, branch: &str) -> String {
+    if let Some(remote) = git::branch_remote(&workspace.path, branch) {
+        return remote;
+    }
+    for preferred in ["origin", "upstream", "fork"] {
+        if workspace.remotes.iter().any(|remote| remote == preferred) {
+            return preferred.to_string();
+        }
+    }
+    workspace
+        .remotes
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "origin".into())
+}
+
+fn default_push_remote(workspace: &Workspace, branch: &str) -> String {
+    // Pushing to the official mirror is almost never what a packager wants;
+    // prefer the user's fork when one exists.
+    if workspace.remotes.iter().any(|remote| remote == "fork") {
+        return "fork".into();
+    }
+    if let Some(remote) = git::branch_remote(&workspace.path, branch) {
+        return remote;
+    }
+    for preferred in ["origin", "upstream"] {
+        if workspace.remotes.iter().any(|remote| remote == preferred) {
+            return preferred.to_string();
+        }
+    }
+    workspace
+        .remotes
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "origin".into())
 }
 
 fn parse_index(tokens: &[String], default: usize) -> Result<usize> {
@@ -1742,5 +1925,118 @@ mod tests {
     fn error_type_formats() {
         let error = Error::Invalid("bad".into());
         assert!(error.to_string().contains("bad"));
+    }
+
+    #[test]
+    fn version_two_settings_commands_work() {
+        let mut app = App::test_new();
+        app.execute_command("theme dark").unwrap();
+        assert_eq!(app.settings.theme, ThemeName::Dark);
+        app.execute_command("theme").unwrap();
+        assert_eq!(app.settings.theme, ThemeName::Light);
+        app.execute_command("theme toggle").unwrap();
+        assert_eq!(app.settings.theme, ThemeName::Dark);
+        assert!(app.execute_command("theme blue").is_err());
+
+        let before = app.settings.confirm_dangerous;
+        app.execute_command("confirm").unwrap();
+        assert_eq!(app.settings.confirm_dangerous, !before);
+        app.execute_command("confirm off").unwrap();
+        assert!(!app.settings.confirm_dangerous);
+        app.execute_command("confirm on").unwrap();
+        assert!(app.settings.confirm_dangerous);
+        assert!(app.execute_command("confirm maybe").is_err());
+
+        app.execute_command("check-installed on").unwrap();
+        assert!(app.settings.check_installed);
+        app.execute_command("check-installed").unwrap();
+        assert!(!app.settings.check_installed);
+
+        assert_eq!(
+            crate::db::get_setting(app.database.conn(), "theme")
+                .unwrap()
+                .as_deref(),
+            Some("dark")
+        );
+        assert_eq!(
+            crate::db::get_setting(app.database.conn(), "confirm_dangerous")
+                .unwrap()
+                .as_deref(),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn workspace_add_scans_packages_and_removal_honours_confirmations() {
+        let mut app = App::test_new();
+        let root = std::env::temp_dir().join(format!("vf-app-ws-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("srcpkgs/hello")).unwrap();
+        fs::write(
+            root.join("srcpkgs/hello/template"),
+            "pkgname=hello\nversion=1.0\nrevision=1\nshort_desc=Hi\nmaintainer=A <a@b.co>\nlicense=MIT\nhomepage=https://example.com\nbuild_style=configure\ndistfiles=\nchecksum=\n",
+        )
+        .unwrap();
+
+        app.execute_command(&format!("workspace add {}", root.display()))
+            .unwrap();
+        assert_eq!(app.active_ws, Some(0));
+        assert_eq!(app.packages.len(), 1);
+        assert_eq!(app.build_op_index, BuildOp::default_index());
+        assert_eq!(app.selected_op(), BuildOp::Package);
+
+        app.execute_command("pkg open hello").unwrap();
+        assert_eq!(app.screen, Screen::Template);
+        assert_eq!(
+            app.template.as_ref().map(|info| info.name()),
+            Some("hello".into())
+        );
+
+        let name = root.file_name().unwrap().to_string_lossy().into_owned();
+        let remove = format!("workspace remove {name}");
+        assert_eq!(
+            app.execute_command(&remove).unwrap(),
+            "confirmation required"
+        );
+        assert!(app.confirm.is_some());
+        app.confirm = None;
+
+        app.execute_command("confirm off").unwrap();
+        let output = app.execute_command(&remove).unwrap();
+        assert!(output.contains("removed"), "{output}");
+        assert!(app.confirm.is_none());
+        assert!(app.workspaces.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_logs_command_loads_full_tail_and_bumps_epoch() {
+        let mut app = App::test_new();
+        let dir = std::env::temp_dir().join(format!("vf-app-logs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("build.log");
+        let content: String = (0..5100).map(|i| format!("line {i}\n")).collect();
+        fs::write(&log_path, content).unwrap();
+        app.builds = vec![BuildRecord {
+            id: 1,
+            workspace: "w".into(),
+            package: "hello".into(),
+            operation: "build".into(),
+            status: "success".into(),
+            started_at: "now".into(),
+            finished_at: None,
+            duration_seconds: Some(1),
+            log_path: Some(log_path.to_string_lossy().into_owned()),
+        }];
+        let epoch = app.build_log_epoch;
+        let output = app.execute_command("build logs 0").unwrap();
+        assert!(output.contains("5000"), "{output}");
+        assert_eq!(app.build_logs.len(), 5000);
+        assert_eq!(app.build_logs.first().map(String::as_str), Some("line 100"));
+        assert_eq!(app.build_logs.last().map(String::as_str), Some("line 5099"));
+        assert_eq!(app.screen, Screen::BuildCenter);
+        assert_eq!(app.build_log_epoch, epoch + 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

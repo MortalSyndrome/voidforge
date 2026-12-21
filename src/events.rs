@@ -28,6 +28,10 @@ pub enum UiEvent {
         level: NoticeLevel,
         message: String,
     },
-    GitSnapshot(GitSnapshot),
+    GitSnapshot {
+        workspace_id: i64,
+        request: u64,
+        snapshot: GitSnapshot,
+    },
     UpdateInfo(UpdateInfo),
 }

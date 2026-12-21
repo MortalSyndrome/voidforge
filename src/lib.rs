@@ -1,3 +1,6 @@
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APP_NAME: &str = "VoidForge";
+
 pub mod app;
 pub mod build;
 pub mod db;

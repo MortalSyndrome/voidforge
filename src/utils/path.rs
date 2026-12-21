@@ -3,14 +3,23 @@ use std::path::{Component, Path, PathBuf};
 use crate::error::{invalid, Result};
 
 pub fn expand_home(input: &str) -> Result<PathBuf> {
-    let raw = if input == "~" {
-        home_dir()?.to_string_lossy().into_owned()
-    } else if let Some(rest) = input.strip_prefix("~/") {
-        home_dir()?.join(rest).to_string_lossy().into_owned()
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(invalid("path is empty"));
+    }
+    let path = if trimmed == "~" {
+        home_dir()?
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        home_dir()?.join(rest)
     } else {
-        input.to_string()
+        let candidate = PathBuf::from(trimmed);
+        if candidate.is_absolute() {
+            candidate
+        } else {
+            std::env::current_dir()?.join(candidate)
+        }
     };
-    normalize(PathBuf::from(raw))
+    normalize(path)
 }
 
 pub fn normalize(path: PathBuf) -> Result<PathBuf> {

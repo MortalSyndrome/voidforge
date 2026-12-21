@@ -1,5 +1,52 @@
 # Changelog
 
+## 2.0.0 — 2026-12-19
+
+The “simpler and more magical” release: every known 1.x bug fixed, rough edges removed, and a complete guide built into the application.
+
+### Highlights
+
+- **Complete in-app guide**: press `F1` or `?` anywhere for a scrollable guide covering all 10 screens, keys, mouse actions, commands, workflows, logs and settings.
+- **Running version visible**: shown in the window header, Dashboard, Settings, Help and via `voidforge --version` (`-V`, `version`).
+- **CLI flags**: `voidforge --help` (`-h`, `help`) prints usage; unknown arguments exit with status 2 and a clear message.
+- **Always-current launcher**: installation docs now recommend linking `~/.local/bin/voidforge` to `target/release/voidforge`, so rebuilding immediately updates the `voidforge` command.
+- **Build defaults**: the selected build phase defaults to `pkg`; pressing `b` builds the package instead of running `bootstrap`.
+- **Visible action buttons**: **Edit template** / **Validate template** on Template and **Apply patch** / **Revert patch** on Patches are rendered and clickable.
+- **Easier settings**: `:theme` toggles (also `:theme toggle` and `t` on Settings), `:confirm [on|off]`, `:check-installed [on|off]`, `:settings`, and palette entries for all of them. `:confirm off` bypasses confirmation dialogs.
+- **Editor priority**: saved setting → `$EDITOR` → `micro`, ignoring empty values; `e` edits templates and patches.
+- **Help overlay**: `F1` opens and closes the guide; scrolling with arrows, `j/k`, `PgUp/PgDn`, `Home/End`.
+
+### Bug fixes
+
+- **Distfiles direction fixed**: `distfiles` entries use Void's `URL>filename` order (previously reversed); plain URLs derive a safe filename.
+- **Content checksums**: `checksum` entries prefixed with `@` are handled correctly by verification and GitHub detection.
+- **Archive extraction**: `.zip`, `.gz`, `.bz2` and `.tar`/`.tar.gz`/`.tar.bz2` sources extract properly.
+- **Patch application**: versioned masterdirs (`masterdir-<arch>` containing `.xbps_chroot_init`) are detected instead of assuming `masterdir`.
+- **Patch from Git diff**: falls back to the extracted source tree when the workspace diff is empty; accepts an optional `[file]` argument to limit the patch to one file.
+- **Release listing**: recursively finds `.xbps` outputs under `hostdir/<arch>/binpkgs` (including subdirectories) and records their location.
+- **Repository indexing**: indexes each output directory that actually contains packages.
+- **Release metadata**: `:release info <name>` queries metadata using the active workspace path.
+- **Git branch creation**: `:git branch-new <name>` now creates *and switches to* the new branch, updates the workspace snapshot and reports it.
+- **Git remote defaults**: fetch prefers the branch's tracked remote, then `origin`/`upstream`/`fork`; push prefers `fork`; pull performs a normal merge (`--no-rebase --no-edit`) instead of rejecting non-fast-forward histories.
+- **Workspace switching**: `:workspace add`, `clone` and `use` no longer leave an out-of-range active index, stale package selection, old git data or a stuck loading flag.
+- **Stale background snapshots**: Git snapshot events carry workspace and request IDs so late results cannot overwrite the newly selected workspace.
+- **Selection refresh**: editor, patch, draft and remove-patch actions use a lightweight template reload instead of rescanning the entire workspace.
+- **Dependencies**: repository package names are scanned once per workspace and reused for selection changes.
+- **Build logs**: `:build logs [index]` loads up to 5,000 lines (matching the live tail); clearing and replacing logs correctly rewrap the view. `:release index` runs directly.
+- **TUI hit-testing and rendering**: Template/Patches screens keep button rows visible on narrow terminals; empty logs explain the selected phase and description.
+
+### Performance
+
+- Parallel template scanning with a worker cap and single-threaded fast path for small repositories.
+- Incremental wrapped-row updates for live build logs (no full re-wrap every frame).
+- Cached repository dependency scan, cached tool detection and cached package filters.
+- Lightweight refresh after external editor and patch actions; background git snapshots for stage/unstage/commit/branch operations.
+
+### Quality gate
+
+- 66 unit tests and 6 integration tests pass (including CLI `--version`/`--help`, workspace command, log epoch, help content, action buttons, palette, F1 and incremental log wrapping).
+- `cargo fmt --all -- --check`, `cargo check --all-targets`, `cargo clippy --all-targets -- -D warnings` and `cargo build --release` succeed.
+
 ## 1.1.0 — 2026-12-07
 
 Upstream update detection and editor improvements:
@@ -24,7 +71,7 @@ Performance and responsiveness fix for large `void-packages` trees:
 - **Low-idle CPU usage**: The event loop now blocks on terminal events instead of busy-polling every 100 ms.
 - Tool version lookups are cached across the process lifetime.
 
-Quality gate: 28 unit tests and 5 integration tests pass; release build succeeds.
+Quality gate: 28 unit tests and 5 integration tests pass; fmt, clippy (`-D warnings`) and the release build succeed.
 
 ## 1.0.0 — 2026-11-27
 

@@ -160,7 +160,9 @@ fn edit_template(
         Hide
     )?;
     if result.is_ok() {
-        app.refresh_all();
+        // Only the selected template changed; avoid rescanning the whole
+        // repository (thousands of templates) after closing the editor.
+        app.reload_selected_template();
     }
     match result {
         Ok(()) => app.notify(

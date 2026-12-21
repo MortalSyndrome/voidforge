@@ -418,6 +418,7 @@ pub struct BuildLogState {
     width: usize,
     synced: usize,
     revision: u64,
+    epoch: u64,
 }
 
 impl BuildLogState {
@@ -428,11 +429,12 @@ impl BuildLogState {
         }
     }
 
-    pub fn sync(&mut self, lines: &[String], width: usize, revision: u64) {
+    pub fn sync(&mut self, lines: &[String], width: usize, revision: u64, epoch: u64) {
         let width = width.max(1);
         let rewrap = width != self.width
-            || (revision != self.revision && lines.len() <= self.synced)
-            || lines.len() < self.synced;
+            || epoch != self.epoch
+            || lines.len() < self.synced
+            || (revision != self.revision && lines.len() <= self.synced);
         if rewrap {
             self.rewrap(lines, width);
         } else if lines.len() > self.synced {
@@ -443,6 +445,7 @@ impl BuildLogState {
         }
         self.width = width;
         self.revision = revision;
+        self.epoch = epoch;
         if self.follow {
             self.offset = self.rows.len().saturating_sub(self.viewport.max(1));
         }
@@ -531,6 +534,7 @@ impl BuildLogState {
     pub fn clear(&mut self) {
         self.rows.clear();
         self.synced = 0;
+        self.epoch = self.epoch.wrapping_add(1);
         self.offset = 0;
         self.follow = true;
     }
@@ -838,7 +842,7 @@ mod tests {
         let mut log = BuildLogState::new();
         log.viewport = 2;
         let lines: Vec<String> = (0..10).map(|i| format!("line {i}")).collect();
-        log.sync(&lines, 20, 1);
+        log.sync(&lines, 20, 1, 1);
         assert!(log.follow);
         assert_eq!(log.offset, 8);
         log.scroll(-3);
@@ -854,14 +858,37 @@ mod tests {
         let mut log = BuildLogState::new();
         log.viewport = 5;
         let mut lines = vec!["one two three".to_string()];
-        log.sync(&lines, 5, 1);
+        log.sync(&lines, 5, 1, 1);
         let first = log.rows.len();
         assert_eq!(first, wrap_text(&lines[0], 5).len());
         lines.push("four five six".to_string());
-        log.sync(&lines, 5, 2);
+        log.sync(&lines, 5, 2, 1);
         assert_eq!(log.rows.len(), first + wrap_text(&lines[1], 5).len());
-        log.sync(&lines, 20, 2);
+        log.sync(&lines, 20, 2, 1);
         assert_eq!(log.rows.len(), 2);
+    }
+
+    #[test]
+    fn build_log_rewraps_when_epoch_changes_even_if_new_log_is_longer() {
+        let mut log = BuildLogState::new();
+        log.viewport = 3;
+        let old = vec![
+            "old a".to_string(),
+            "old b".to_string(),
+            "old c".to_string(),
+        ];
+        log.sync(&old, 20, 1, 1);
+        let new = vec![
+            "new a".to_string(),
+            "new b".to_string(),
+            "new c".to_string(),
+            "new d".to_string(),
+            "new e".to_string(),
+        ];
+        log.sync(&new, 20, 2, 2);
+        assert_eq!(log.rows.len(), 5);
+        assert_eq!(log.rows[0].text, "new a");
+        assert!(log.follow);
     }
 
     #[test]

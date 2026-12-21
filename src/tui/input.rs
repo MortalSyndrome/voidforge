@@ -29,15 +29,21 @@ pub const PALETTE_COMMANDS: &[(&str, &str)] = &[
     ("Validate template", "template validate"),
     ("Edit template", "template edit"),
     ("Dependency cycles", "deps cycles"),
+    ("Create patch from git diff", "patch from-git"),
     ("Verify distfiles", "source verify"),
     ("Check for updates", "update check"),
     ("Open upstream GitHub", "update open"),
     ("Git status", "git status"),
     ("Git diff", "git diff"),
+    ("Git fetch", "git fetch"),
+    ("Git pull", "git pull"),
+    ("Git push", "git push"),
     ("List releases", "release list"),
     ("Index repository", "release index"),
     ("Diagnose last build", "diagnose last"),
-    ("Toggle theme", "theme dark"),
+    ("Toggle theme", "theme toggle"),
+    ("Toggle confirmations", "confirm"),
+    ("Toggle installed checks", "check-installed"),
     ("Refresh workspace", "workspace refresh"),
     ("Help", "help"),
     ("Quit", "quit"),
@@ -78,7 +84,7 @@ pub fn handle_key(app: &mut App, ui: &mut UiState, key: KeyEvent) -> KeyOutcome 
             };
             app.select_screen(Screen::ALL[index]);
         }
-        KeyCode::Char('?') => app.help = true,
+        KeyCode::Char('?') | KeyCode::F(1) => app.help = true,
         KeyCode::Char(':') => {
             app.command_mode = true;
             app.command = ":".into();
@@ -224,7 +230,7 @@ fn help_key(app: &mut App, ui: &mut UiState, key: KeyEvent) -> KeyOutcome {
     }
     let total = ui.help.total;
     match key.code {
-        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => {
+        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::F(1) => {
             app.help = false;
             ui.help.home();
         }
@@ -469,7 +475,10 @@ fn start_selected_build(app: &mut App) {
 }
 
 fn edit_selected(app: &mut App) -> KeyOutcome {
-    if matches!(app.screen, Screen::Template | Screen::Packages) {
+    if matches!(
+        app.screen,
+        Screen::Template | Screen::Packages | Screen::Patches
+    ) {
         match app.selected_template_for_edit() {
             Ok(path) => KeyOutcome::Edit(path),
             Err(error) => {
@@ -483,7 +492,13 @@ fn edit_selected(app: &mut App) -> KeyOutcome {
 }
 
 fn run_command(app: &mut App, command: &str) -> KeyOutcome {
-    match app.execute_command(command) {
+    let output = app.execute_command(command);
+    notify_command(app, output);
+    KeyOutcome::Continue
+}
+
+fn notify_command(app: &mut App, output: crate::error::Result<String>) {
+    match output {
         Ok(message) => {
             if !message.is_empty() {
                 app.notify(NoticeLevel::Info, message);
@@ -491,7 +506,6 @@ fn run_command(app: &mut App, command: &str) -> KeyOutcome {
         }
         Err(error) => app.notify(NoticeLevel::Error, error.to_string()),
     }
-    KeyOutcome::Continue
 }
 
 fn char_byte(text: &str, char_index: usize) -> usize {
@@ -664,6 +678,7 @@ fn button_action(app: &mut App, ui: &mut UiState, button: ButtonId) {
         ButtonId::ClearLog => {
             app.clear_build_logs();
             ui.build_log.clear();
+            ui.build_log.resume_follow();
         }
         ButtonId::EditTemplate => {
             let outcome = edit_selected(app);
@@ -796,7 +811,7 @@ mod tests {
         ui.build_log.viewport = 3;
         let lines: Vec<String> = (0..20).map(|i| format!("line {i}")).collect();
         app.build_logs = lines;
-        ui.build_log.sync(&app.build_logs, 40, 1);
+        ui.build_log.sync(&app.build_logs, 40, 1, 1);
         let before = ui.build_log.offset;
         let mouse = MouseEvent {
             kind: MouseEventKind::ScrollUp,
@@ -890,5 +905,34 @@ mod tests {
         assert_eq!(app.command, ":jobs 4");
         let _ = handle_key(&mut app, &mut ui, key(KeyCode::Backspace));
         assert_eq!(app.command, ":jobs ");
+    }
+
+    #[test]
+    fn f1_opens_and_closes_help() {
+        let mut app = App::test_new();
+        let mut ui = UiState::new(app.screen);
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::F(1)));
+        assert!(app.help);
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::F(1)));
+        assert!(!app.help);
+    }
+
+    #[test]
+    fn palette_exposes_version_two_actions() {
+        for command in [
+            "theme toggle",
+            "confirm",
+            "check-installed",
+            "git fetch",
+            "git push",
+            "patch from-git",
+        ] {
+            assert!(
+                PALETTE_COMMANDS
+                    .iter()
+                    .any(|(_, candidate)| *candidate == command),
+                "palette missing {command}"
+            );
+        }
     }
 }

@@ -1,4 +1,4 @@
- <div align="center">
+<div align="center">
 
 <img src="banner.png" alt="VoidForge" width="100%">
 
@@ -14,11 +14,11 @@ A native Rust terminal workspace for package development, real builds, diagnosti
 ![MIT](https://img.shields.io/badge/LICENSE-MIT-2EA043?style=flat-square)
 ![Rust](https://img.shields.io/badge/RUST-1.89%2B-2EA043?style=flat-square)
 ![Void Linux](https://img.shields.io/badge/TARGET-VOID_LINUX-2EA043?style=flat-square)
-![Version](https://img.shields.io/badge/VERSION-1.1.0-2EA043?style=flat-square)
+![Version](https://img.shields.io/badge/VERSION-2.0.0-2EA043?style=flat-square)
 
 **Rust · Ratatui · Crossterm · SQLite · xbps-src**
 
-[Features](#features) · [Installation](#installation) · [Getting Started](#getting-started) · [Commands](#command-reference) · [Contributing](#development-and-testing)
+[Features](#features) · [Installation](#installation) · [Getting Started](#getting-started) · [Commands](#command-reference) · [Persian Quickstart](docs/quickstart-fa.md) · [راهنمای فارسی](READMEFA.md)
 
 </div>
 
@@ -26,49 +26,58 @@ A native Rust terminal workspace for package development, real builds, diagnosti
 
 ## About
 
-I built VoidForge to make package development on Void Linux more organized, accessible and efficient.
+VoidForge makes package development on Void Linux organized, fast and pleasant. Instead of jumping between a template, a build terminal, log files, diagnostic tools and Git commands, you get one native terminal workspace while the official Void Linux toolchain still does the real work.
 
-Working on packages often means moving between templates, terminals, build output, diagnostic tools and Git commands. VoidForge brings these workflows together in one native terminal application while keeping the official Void Linux toolchain responsible for the actual work.
+VoidForge reads real `srcpkgs` templates from disk, runs official `xbps-src` phases, captures build output, manages patches and explains failures using actual build logs.
 
-VoidForge works directly with your local `void-packages` repository. It inspects real templates, runs official `xbps-src` commands, captures build output, manages patches and helps investigate failures using actual build logs.
+**VoidForge is not a simulator.** It never invents mock build output or replaces the underlying package tools. Every build, diagnostic, patch operation and repository action works with real files and real utilities.
 
-**VoidForge is not a simulator.** It does not generate mock build output or replace the underlying package tools with approximations. Operations work with real files, real repositories and real system utilities.
+> **Persian users:** for a short, practical Persian tutorial see [`docs/quickstart-fa.md`](docs/quickstart-fa.md); the complete Persian guide is in [`READMEFA.md`](READMEFA.md).
 
 ## Project Status
 
-**Stable release · Version 1.1.0**
+**Stable release · Version 2.0.0**
 
-VoidForge has reached a complete and usable state for its current feature scope. The core package development workflow is implemented, the previously identified interface and usability problems have been addressed, and the application is ready for everyday use on its supported platform.
+Version 2 is the “make it magical” release: every known 1.x bug was fixed, rough edges were removed, the interface became simpler, and a complete guide now lives inside the application itself.
 
 | Area | Status |
 | --- | --- |
 | Package and template management | Complete |
-| Workspace management | Complete |
-| Dependency inspection and cycle detection | Complete |
-| Patch creation and management | Complete |
-| Source verification and handling | Complete |
-| Real `xbps-src` build execution | Complete |
-| Live build output and log navigation | Complete |
-| Build diagnostics | Complete |
-| Git integration | Complete |
-| Release archive inspection and repository indexing | Complete |
+| Workspace management (`add`, `clone`, `use`, switch) | Complete |
+| Dependency inspection, caching and cycle detection | Complete |
+| Patch creation, `from-git`, apply/revert with backups | Complete |
+| Source verification, download and extraction (`zip`, `gz`, `bz2`, `tar`) | Complete |
+| Real `xbps-src` build execution with live logs | Complete |
+| Build diagnostics with log evidence | Complete |
+| Git integration (`branch-new`, fetch/pull/push defaults) | Complete |
+| Release archive inspection (recursive) and indexing | Complete |
 | Upstream update detection (version, checksum, GitHub link) | Complete |
-| Mouse interaction and panel navigation | Implemented |
-| Independent scrolling and text wrapping | Implemented |
-| Startup and idle performance improvements | Implemented |
+| Mouse, clickable buttons and full panel navigation | Implemented |
+| Complete in-app guide (`F1` / `?`) | Implemented |
+| Always-current `voidforge` launcher + `--version` / `--help` | Implemented |
 
-**Known issues:** No outstanding issues are currently listed for the implemented feature set. This does not mean that future bugs are impossible; reports and reproducible issues are welcome.
+## What's New in 2.0.0
 
-## What's New in 1.1.0
+### Simpler and more magical
 
-This release focuses on keeping package templates current and making the editor experience smoother.
+- **Complete in-app guide** — press `F1` or `?` anywhere to open the new scrollable guide with every screen, key, mouse action, command and workflow. `voidforge --help` and `voidforge --version` now work from the shell too.
+- **Version everywhere** — the running version appears in the window header, Dashboard, Settings and Help.
+- **Sensible defaults** — the highlighted build phase now defaults to `pkg`; `b` builds a package instead of starting with `bootstrap`.
+- **Fewer hidden controls** — **Edit template** / **Validate template** buttons now appear on the Template screen, and **Apply patch** / **Revert patch** buttons appear on the Patches screen. They are clickable as well as available through keys and commands.
+- **Simple toggles** — `:theme` (no argument), `:theme toggle`, `t` on Settings, `:confirm [on|off]` and `:check-installed [on|off]` make preferences quick to change.
+- **Better command palette** — includes theme, confirmation, installed-package checks and patch-from-git actions.
+- **Clearer editing** — `e` opens the selected template or patch from Packages, Template and Patches. Editor priority is: saved setting → `$EDITOR` → `micro`.
+- **Build Center clarity** — the empty log panel names the selected phase and explains it; stored logs load up to **5,000 lines**.
 
-- **Micro as the default editor** — templates now open in [micro](https://micro-editor.github.io) by default; `$EDITOR` and `:editor <command>` still override it.
-- **Upstream update detection** — VoidForge finds the GitHub project for a package from its `homepage` or `distfiles`, reads the latest release (falling back to the newest tag), and compares it with the template version.
-- **Per-package status markers** — `↑` means an update is available, `=` means up to date, and `?` means unknown, shown directly in the Packages list.
-- **Upstream detail panel** — current and latest version, declared checksums with SHA-256 validation, homepage, GitHub link and notes for the selected package.
-- **Action buttons and commands** — **Check updates** and **Open GitHub** buttons on the Packages screen, plus the `u` key, `:update check [name]` and `:update open`.
-- **Non-blocking checks** — version lookups run on a background thread, so the interface stays responsive while GitHub is queried.
+### Bug fixes and reliability
+
+- **Distfiles parsing fixed** — `URL>filename` is interpreted in the real Void order, `@` content checksums are supported, and archives in `zip`, `gzip`, `bzip2` and `tar` formats extract correctly.
+- **Patch application fixed** — versioned masterdirs such as `masterdir-x86_64` are detected, `:patch apply` / `:patch revert` work against the extracted source, and `:patch from-git <name>.patch [file]` can limit the diff to one file.
+- **Release tools fixed** — `.xbps` archives are found recursively under `hostdir/<arch>/binpkgs`, `:release index` indexes each output directory, and `:release info <name>` reads metadata from the active workspace.
+- **Git operations improved** — `:git branch-new` creates *and switches to* the branch; fetch prefers the branch upstream remote; push prefers `fork`; pull can merge instead of failing on non-fast-forward updates.
+- **Workspace bugs fixed** — `:workspace add`, `:workspace clone` and `:workspace use` now select the right workspace, reset package/git state and start a fresh background snapshot.
+- **No stale UI data** — background Git snapshots carry request/workspace identifiers, older results are ignored, dependency repository scans are cached, and filtered package lists are invalidated correctly.
+- **Faster, smoother TUI** — templates scan in parallel, build logs append incrementally instead of re-wrapping every frame, and editor/patch/git actions no longer rescan thousands of templates unnecessarily.
 
 See the [changelog](CHANGELOG.md) for the complete list.
 
@@ -78,70 +87,64 @@ See the [changelog](CHANGELOG.md) for the complete list.
 - Browse, search and filter real `srcpkgs` templates.
 - Create, duplicate, rename and inspect packages.
 - View package variables and subpackage functions.
-- Validate templates and open them in an external editor (defaults to `micro`).
+- Validate templates statically and open them in an external editor.
+- Click **Edit template** / **Validate template** directly on the Template screen.
 
 ### Update Detection
-- Look up a package's upstream GitHub project from its `homepage` or `distfiles`.
-- Query the latest release (falling back to the newest tag) and compare it with the template version.
-- Show a per-package status marker in the list: `↑` needs update, `=` up to date, `?` unknown.
-- Display the current/latest version, checksums (and whether they are valid SHA-256), homepage and GitHub link in a dedicated section.
-- Jump straight to the upstream project with the **Open GitHub** button (or `:update open`).
+- Discover a package's GitHub project from `homepage` or `distfiles`.
+- Compare the template version with the latest release or tag.
+- See per-package markers: `↑` update available, `=` up to date, `?` unknown.
+- Inspect checksums (including SHA-256 validity), homepage and GitHub link.
+- Jump to the upstream page with **Open GitHub** or `:update open`.
 
 ### Dependency Analysis
 - Inspect `depends`, `makedepends`, `hostmakedepends` and `checkdepends`.
-- Detect dependency cycles and inspect package relationships.
+- Detect dependency cycles across the workspace.
+- Cache repository scans so selection stays instant.
 
 ### Patch Workshop
-- Browse and preview existing patches.
-- Create patches or generate them from Git changes.
-- Apply and revert patches with validation and backup protection.
+- Browse and preview existing patches; click **Apply patch** / **Revert patch**.
+- Create drafts, generate patches from Git diffs (whole workspace, one file, or extracted source), apply and revert with backups.
 
 ### Build Center
-- Execute official `xbps-src` build phases.
-- Configure parallel build jobs.
-- Stream real build output while a build is running.
-- Cancel active builds.
-- Browse build history and timestamped logs.
-- Inspect generated package archives.
+- Execute official `xbps-src` phases with configurable parallelism.
+- Stream real build output live with `FOLLOW` / `PAUSED` state.
+- Cancel active builds; browse history and load up to 5,000 log lines.
+- Inspect generated `.xbps` archives recursively, including subdirectories.
 
 ### Diagnostics
-- Analyze actual build logs.
-- Identify errors and warnings with relevant log evidence.
-- Inspect template and workspace validation results.
+- Analyze real build logs with cited line numbers.
+- Inspect template and workspace validation findings.
+- Jump from a failed build straight to Diagnostics.
 
 ### Git Integration
-- Inspect repository status and diffs.
-- Stage and unstage changes.
-- Create commits and manage branches, tags and remotes.
-- Fetch, pull and push with confirmation.
+- Inspect status and diffs loaded in the background without freezing the UI.
+- Stage, unstage, commit, create/switch branches (`branch-new`), fetch, pull and push.
+- Smart defaults: fetch follows the branch upstream, push prefers your `fork` remote.
+- Confirmation prompts for destructive or remote actions (configurable with `:confirm`).
 
 ### Workspace and Repository Management
-- Register multiple local package repositories.
-- Clone and switch between workspaces.
-- Validate workspace configuration and refresh repository information.
-- Inspect release archives and manage local repository indexes with `xbps-rindex`.
+- Register, clone, switch, validate and refresh multiple local package repositories.
+- List release archives recursively and index each local repository directory with `xbps-rindex`.
+- Query package metadata from the active workspace.
 
 ### Terminal Experience
 - Ten dedicated screens with keyboard and mouse navigation.
-- Clickable sidebar entries, tabs, list items, panels and contextual controls.
+- Clickable sidebar entries, tabs, list rows, buttons and palette entries.
 - Independent scrolling for lists, previews, diffs, diagnostics and logs.
-- Persistent scroll positions and automatic text wrapping.
-- Searchable Command Palette with `Ctrl+K`.
-- Live build log following with explicit `FOLLOW` and `PAUSED` states.
-- Dark and light themes.
-- Focus-aware panels and in-app help.
+- Searchable command palette (`Ctrl+K`).
+- Dark and light themes, switchable with `:theme` or `t` on Settings.
+- Complete built-in guide (`F1` or `?`).
 
 ## Performance and Reliability
 
-The 1.1.0 release keeps the interface responsive on large `void-packages` repositories, and upstream update checks run in the background so the UI never blocks.
-
-- Git status collection runs in a background thread instead of blocking application startup.
-- Workspace scanning is deferred until the relevant screen or command needs the data.
-- Tool detection, tool versions and filtered package lists are cached.
-- Terminal event polling blocks while idle instead of repeatedly busy-waiting.
-- Build output and workspace operations use bounded processing and validation.
-
-The result is a more responsive interface, especially when working with repositories containing thousands of package templates.
+- Git snapshots run in the background; stale results are ignored via request identifiers.
+- Templates are scanned in parallel, and small repositories stay on a single thread to avoid overhead.
+- Dependency repository names are cached per workspace.
+- Build logs are appended incrementally to wrapped rows instead of being re-wrapped every frame.
+- Editing a template, applying a patch or committing no longer triggers a full workspace rescan.
+- Tool detection and tool versions are cached.
+- Terminal event polling blocks while idle instead of busy-waiting.
 
 ## Installation
 
@@ -165,29 +168,33 @@ Clone the official package repository:
 git clone https://github.com/void-linux/void-packages.git ~/void-packages
 ```
 
-### Build from source
+### Build and keep `voidforge` up to date
+
+The recommended setup builds from your local clone and links `voidforge` to that build, so every rebuild is immediately what the `voidforge` command runs:
 
 ```bash
-git clone https://github.com/MortalSyndrome/voidforge.git
-cd voidforge
-
+git clone https://github.com/MortalSyndrome/voidforge.git ~/voidforge
+cd ~/voidforge
 cargo build --release
-./target/release/voidforge
+
+mkdir -p ~/.local/bin
+ln -sf "$PWD/target/release/voidforge" ~/.local/bin/voidforge
 ```
 
-Optionally install the executable system-wide:
+Make sure `~/.local/bin` appears **before** `/usr/local/bin` in your `PATH` (Void Linux does this by default). Then verify:
 
 ```bash
-sudo install -Dm755 target/release/voidforge /usr/local/bin/voidforge
+voidforge --version
+voidforge --help
 ```
 
-Then launch it:
+After pulling new source, `cargo build --release` updates the same linked executable — `voidforge` always launches the newest build. You can also use:
 
 ```bash
-voidforge
+cargo install --path . --force
 ```
 
-**Important:** Run VoidForge as your normal user. Do not run the application itself with `sudo`. Package builds should remain unprivileged.
+**Important:** Run VoidForge as your normal user. Never run the application itself with `sudo`. Package builds must remain unprivileged.
 
 ## Getting Started
 
@@ -209,13 +216,13 @@ Validate the workspace:
 :workspace validate
 ```
 
-Browse packages, select a template and start a build:
+Browse packages, pick a template, then build it (the default phase is `pkg`):
 
 ```text
 :build pkg hello
 ```
 
-If a build fails, inspect its logs and diagnostics:
+If a build fails, inspect logs and diagnostics:
 
 ```text
 :build logs
@@ -230,6 +237,8 @@ Review and commit your changes:
 :git stage srcpkgs/hello/template
 :git commit "hello: update to 1.1"
 ```
+
+Need help inside the app? Press `F1` or `?` for the complete guide.
 
 ## Screens and Navigation
 
@@ -254,29 +263,28 @@ Review and commit your changes:
 | `Tab` / `Shift+Tab` | Change panel focus |
 | `j` / `k` or arrow keys | Navigate or scroll |
 | `PageUp` / `PageDown` | Scroll by page |
-| `Home` | Go to the beginning |
-| `End` | Go to the end or resume log following |
-| `Enter` | Confirm, open or activate |
-| `Esc` | Close the current overlay or message |
+| `Home` / `End` | Beginning / end or resume log following |
+| `Enter` | Activate selection, confirm dialog or load log |
+| `Esc` | Close overlay, dialog, command line or message |
 | `:` | Open the command interface |
 | `/` | Filter packages |
-| `u` | Check the selected package for upstream updates |
-| `Ctrl+K` | Open the Command Palette |
-| `?` | Open help |
-| `q` | Quit |
-| `Ctrl+C` | Exit safely |
+| `Ctrl+K` | Open the command palette |
+| `?` or `F1` | Open or close the complete guide |
+| `e` | Edit selected template (also works from Patches) |
+| `v` | Validate selected template |
+| `b` | Build selected package with the highlighted phase |
+| `u` | Check selected package for upstream updates |
+| `x` | Cancel active build |
+| `r` | Rescan workspace data |
+| `t` | Toggle theme while on Settings |
+| `q` / `Ctrl+C` | Quit (confirmation if a build is active) |
 
 ### Mouse interaction
 
-You can use the mouse throughout the interface:
-
 - Click sidebar entries and tabs to switch screens.
-- Click panels and list entries to focus or select them.
+- Click panels, list rows, palette entries and action buttons to activate them.
 - Use the wheel to scroll the panel under the pointer.
-- Interact with visible buttons and Command Palette entries.
-- Overlays capture interaction while they are open.
-
-Long lists, previews, diffs, diagnostic details and build logs maintain their own scroll positions. Build logs follow new output automatically until you scroll away; use `End` to resume following.
+- Overlays and confirmation dialogs capture interaction while open.
 
 ## Command Reference
 
@@ -306,10 +314,11 @@ Long lists, previews, diffs, diagnostic details and build logs maintain their ow
 ### Dependencies and patches
 
 ```text
+:deps
 :deps cycles
 :patch list
 :patch new <name>.patch
-:patch from-git <name>.patch <file>
+:patch from-git <name>.patch [file]
 :patch apply <name>.patch
 :patch revert <name>.patch
 :patch remove <name>.patch
@@ -327,21 +336,18 @@ Long lists, previews, diffs, diagnostic details and build logs maintain their ow
 :build logs [index]
 ```
 
-### Diagnostics and releases
+`index 0` is the newest stored build. Logs load up to 5,000 lines.
+
+### Diagnostics, updates and releases
 
 ```text
 :diagnose last
 :diagnose <build-id>
+:update check [name]
+:update open
 :release list
 :release index
 :release info <name>
-```
-
-### Updates
-
-```text
-:update check [name]
-:update open
 ```
 
 ### Git
@@ -361,23 +367,27 @@ Long lists, previews, diffs, diagnostic details and build logs maintain their ow
 :git tag
 ```
 
-### General
+`:git push` prefers a `fork` remote when present; `:git fetch` prefers the branch upstream remote, then `origin`, `upstream`, `fork`.
+
+### General and settings
 
 ```text
-:theme dark|light
+:settings
+:theme [dark|light|toggle]
 :jobs <1-64>
 :editor <command>
+:confirm [on|off]
+:check-installed [on|off]
 :view <screen>
+:filter <text>
 :help
 :clear
 :quit
 ```
 
-The external editor defaults to [`micro`](https://micro-editor.github.io); override it with `:editor <command>` (or the `EDITOR` environment variable).
+`:theme`, `:confirm` and `:check-installed` toggle when called without an argument. The external editor priority is: saved setting → `$EDITOR` → [`micro`](https://micro-editor.github.io).
 
 ## Storage
-
-VoidForge stores its application data separately from your package repositories.
 
 | Location | Contents |
 | --- | --- |
@@ -390,36 +400,46 @@ Removing a workspace entry does not delete the repository from disk.
 
 ## Safety and Limitations
 
-- The supported target is currently Void Linux x86_64 with glibc.
-- Builds use the real local `xbps-src` toolchain.
+- The supported target is Void Linux x86_64 with glibc.
+- Builds use the real local `xbps-src` toolchain as your user, never as root.
 - Static validation cannot guarantee that a package will build successfully.
 - Git commands use argument arrays rather than shell-generated command strings.
-- Remote Git operations require confirmation.
-- Patch operations include validation and backup protection.
-- Workspace operations are designed to preserve user files.
-- Network operations use bounded timeouts.
+- Remote Git operations require confirmation unless you disable it with `:confirm off`.
+- Patch operations validate paths and keep backups; rejected hunks remain as `.rej` files for inspection.
+- Network operations use bounded timeouts and never prompt interactively for credentials.
+- `:confirm off` makes destructive actions immediate — enable it again when doing risky work.
 
 ## Troubleshooting
 
 **VoidForge reports that it is not running in a terminal.**
 
-Run it inside a terminal emulator with a real TTY.
+Run it inside a real terminal (TTY). Check the shell flags with `voidforge --version` or `voidforge --help`.
 
 **No packages appear.**
 
-Check the active workspace and verify that it contains a `srcpkgs` directory:
+Check the active workspace and verify `srcpkgs` exists:
 
 ```text
 :workspace validate
 ```
 
+**`voidforge` still runs an old version.**
+
+Check which executable is first in your `PATH` and confirm the symlink points to your latest release build:
+
+```bash
+type -a voidforge
+voidforge --version
+ln -sf ~/voidforge/target/release/voidforge ~/.local/bin/voidforge
+```
+
 **Required tools are missing.**
 
-Install the required Void Linux packages and refresh the workspace.
+Install them with `xbps-install` and refresh the workspace with `r`.
 
 **A build fails.**
 
-Inspect the original build log and diagnostic results:
+Inspect the log and diagnostics:
 
 ```text
 :build logs
@@ -428,15 +448,11 @@ Inspect the original build log and diagnostic results:
 
 **The terminal looks incorrect after an unexpected exit.**
 
-Run:
-
-```bash
-reset
-```
+Run `reset` (or `stty sane`).
 
 ## Development and Testing
 
-VoidForge is written in Rust and uses Ratatui and Crossterm for its terminal interface, with SQLite for persistent application data.
+VoidForge is written in Rust and uses Ratatui and Crossterm for the terminal interface, with SQLite for persistent application data.
 
 Run the project quality checks:
 
@@ -448,17 +464,15 @@ cargo clippy --all-targets -- -D warnings
 cargo build --release
 ```
 
-The stable release quality gate includes 28 unit tests and 5 integration tests against a fixture `void-packages` tree. GitHub Actions runs formatting, compilation, tests, Clippy and the release build.
+The 2.0.0 quality gate includes **66 unit tests** and **6 integration tests** against a fixture `void-packages` tree. GitHub Actions runs formatting, compilation, tests, Clippy and the release build on every push and pull request.
 
-Contributions, bug reports and suggestions are welcome. When reporting an issue, include your Void Linux version, steps to reproduce it and relevant output.
+Contributions, bug reports and suggestions are welcome. When reporting an issue, include your Void Linux version, the exact steps to reproduce it, `voidforge --version` output and the relevant log lines.
 
 ## Roadmap
 
-The current release delivers the core package development workflow. My longer term goal is to keep evolving VoidForge into a more comprehensive Integrated Package Development Environment for Void Linux.
+VoidForge 2.0 delivers a complete, comfortable package-development workflow. Future work may expand package testing, template editing, dependency analysis, diagnostics and pull-request preparation. These are goals, not promises for the current release.
 
-Future releases may expand package testing, template editing, dependency analysis, diagnostics and pull request preparation. These are future development goals, not features promised by the current release.
-
-The guiding principle remains simple: **more capability without unnecessary complexity.** VoidForge should stay fast, lightweight and practical, in the spirit of Void Linux.
+The guiding principle remains: **more capability without unnecessary complexity.**
 
 ## License
 

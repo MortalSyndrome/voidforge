@@ -337,6 +337,20 @@ pub fn summary_values(raw: &str, keys: &[&str]) -> HashMap<String, String> {
     values
 }
 
+fn read_entry((name, path): &(String, PathBuf)) -> Option<PackageEntry> {
+    let template = path.join("template");
+    let raw = fs::read_to_string(&template).ok()?;
+    // Parse the three list columns in one pass over the logical lines.
+    let values = summary_values(&raw, &["version", "short_desc", "build_style"]);
+    Some(PackageEntry {
+        name: name.clone(),
+        version: values.get("version").cloned(),
+        description: values.get("short_desc").cloned(),
+        build_style: values.get("build_style").cloned(),
+        path: path.clone(),
+    })
+}
+
 pub fn scan(workspace: &Workspace) -> Result<Vec<PackageEntry>> {
     let srcpkgs = workspace.path.join("srcpkgs");
     if !srcpkgs.is_dir() {
@@ -345,30 +359,46 @@ pub fn scan(workspace: &Workspace) -> Result<Vec<PackageEntry>> {
             workspace.path.display()
         )));
     }
-    let mut entries = Vec::new();
+    let mut paths: Vec<(String, PathBuf)> = Vec::new();
     for item in fs::read_dir(&srcpkgs)? {
         // One unreadable entry must not hide the whole repository.
         let Ok(item) = item else { continue };
         let path = item.path();
-        let template = path.join("template");
-        if !path.is_dir() || !template.is_file() {
+        if !path.is_dir() || !path.join("template").is_file() {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&template) else {
-            continue;
-        };
-        // Use cheap single-value lookups instead of parsing all fields at once.
-        entries.push(PackageEntry {
-            name: path
-                .file_name()
-                .map(|value| value.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            version: summary_value(&raw, "version"),
-            description: summary_value(&raw, "short_desc"),
-            build_style: summary_value(&raw, "build_style"),
-            path,
-        });
+        let name = path
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        paths.push((name, path));
     }
+
+    let workers = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(paths.len().max(1));
+    let mut entries = if workers <= 1 || paths.len() < 64 {
+        paths.iter().filter_map(read_entry).collect()
+    } else {
+        let chunk_size = paths.len().div_ceil(workers);
+        let mut collected = Vec::new();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = paths
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || chunk.iter().filter_map(read_entry).collect::<Vec<_>>())
+                })
+                .collect();
+            for handle in handles {
+                if let Ok(mut part) = handle.join() {
+                    collected.append(&mut part);
+                }
+            }
+        });
+        collected
+    };
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(entries)
 }

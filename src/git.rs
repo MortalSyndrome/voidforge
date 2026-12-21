@@ -202,7 +202,9 @@ pub fn snapshot(dir: &Path) -> Result<GitSnapshot> {
         remotes: remotes(dir).unwrap_or_default(),
         changes: status_changes(dir).unwrap_or_default(),
         log: log(dir, 40).unwrap_or_default(),
-        diff: diff(dir, None).unwrap_or_default(),
+        // Include staged changes as well as unstaged ones so the Diff panel
+        // reflects everything that would go into the next commit.
+        diff: diff_head(dir, None).unwrap_or_default(),
     })
 }
 
@@ -245,10 +247,25 @@ pub fn checkout(dir: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
+/// Create a branch and switch to it in one step. Creating without checking
+/// out left the user on the old branch and made the next edit land in the
+/// wrong place.
 pub fn create_branch(dir: &Path, branch: &str) -> Result<()> {
     check_branch(branch)?;
-    run(&["branch", &format!("refs/heads/{branch}")], dir)?;
+    run(&["checkout", "-b", branch], dir)?;
     Ok(())
+}
+
+/// Remote configured for `branch.<name>.remote`, if any (`.` means local).
+pub fn branch_remote(dir: &Path, branch: &str) -> Option<String> {
+    if branch.is_empty() || branch == "detached" {
+        return None;
+    }
+    let key = format!("branch.{branch}.remote");
+    run(&["config", "--get", &key], dir)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty() && value != ".")
 }
 
 pub fn fetch(dir: &Path, remote: &str) -> Result<String> {
@@ -259,7 +276,10 @@ pub fn fetch(dir: &Path, remote: &str) -> Result<String> {
 pub fn pull(dir: &Path, remote: &str, branch: &str) -> Result<String> {
     check_argument("remote name", remote)?;
     check_argument("branch name", branch)?;
-    run(&["pull", "--ff-only", "--", remote, branch], dir)
+    run(
+        &["pull", "--no-rebase", "--no-edit", "--", remote, branch],
+        dir,
+    )
 }
 
 pub fn push(dir: &Path, remote: &str, branch: &str) -> Result<String> {

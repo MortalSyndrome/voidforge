@@ -102,7 +102,8 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App, ui: &UiState, theme: 
     };
     let focus = ui.focus.focused();
     let title = format!(
-        " VoidForge  ·  {}  ·  {}  ·  {}  ·  focus: {} ",
+        " VoidForge {}  ·  {}  ·  {}  ·  {}  ·  focus: {} ",
+        crate::VERSION,
         app.screen.label(),
         workspace,
         build,
@@ -181,7 +182,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App, ui: &UiState, theme: 
     } else if ui.palette.open {
         "command palette open — type to filter, Enter to run, Esc to close".into()
     } else {
-        "Tab focus · Shift+Tab back · Ctrl+K commands · ? help · q quit · mouse: wheel/click".into()
+        "Tab focus · Ctrl+K commands · F1/? help · : commands · q quit · mouse: wheel/click".into()
     };
     let lines = if area.height >= 2 {
         vec![
@@ -276,13 +277,14 @@ fn host_text(app: &App) -> String {
         .map(|item| item.path.display().to_string())
         .unwrap_or_else(|| "none".into());
     format!(
-        "OS              {}\nKernel          {}\nArch / libc     {} / {}\nSupport         {}\nWorkspace       {}",
+        "OS              {}\nKernel          {}\nArch / libc     {} / {}\nSupport         {}\nWorkspace       {}\nVoidForge       {}",
         app.host.os_pretty,
         app.host.kernel,
         app.host.arch,
         app.host.libc,
         support,
-        workspace
+        workspace,
+        crate::VERSION
     )
 }
 
@@ -480,7 +482,7 @@ fn render_workspaces(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState,
 
     let detail = match app.active_workspace() {
         Some(ws) => format!(
-            "Name            {}\nPath            {}\nBranch          {}\nRemotes         {}\nValid           {}\nCreated         {}\n\nCommands\n  :workspace add|clone|use|validate|refresh|remove",
+            "Name            {}\nPath            {}\nBranch          {}\nRemotes         {}\nValid           {}\nCreated         {}\n\nCommands\n  :workspace add <path> · clone <url> [name] · use <name>\n  :workspace validate · refresh · remove <name>",
             ws.name,
             ws.path.display(),
             ws.branch,
@@ -488,7 +490,7 @@ fn render_workspaces(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState,
             ws.valid,
             ws.created_at
         ),
-        None => "Next\n  Register a local void-packages tree with :workspace add <path>".into(),
+        None => "Next\n  Register a local void-packages tree with :workspace add <path>\n  or clone one with :workspace clone <url> [name]".into(),
     };
     render_text_panel(
         frame,
@@ -686,16 +688,17 @@ fn render_tabs(
 
 fn render_template(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
     let body = render_tabs(frame, area, ui, Screen::Template, theme);
-    let narrow = body.width < 60;
+    let outer = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).split(body);
+    let narrow = outer[0].width < 60;
     let chunks = if narrow {
         Layout::vertical([
             Constraint::Percentage(35),
             Constraint::Percentage(40),
             Constraint::Min(1),
         ])
-        .split(body)
+        .split(outer[0])
     } else {
-        Layout::horizontal([Constraint::Percentage(42), Constraint::Min(1)]).split(body)
+        Layout::horizontal([Constraint::Percentage(42), Constraint::Min(1)]).split(outer[0])
     };
 
     let mut vars: Vec<(String, String)> = app
@@ -779,6 +782,24 @@ fn render_template(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, t
         &validation,
         theme,
     );
+    render_button_row(
+        frame,
+        outer[1],
+        ui,
+        &[
+            (
+                "Edit template",
+                ButtonId::EditTemplate,
+                app.template.is_some(),
+            ),
+            (
+                "Validate template",
+                ButtonId::ValidateTemplate,
+                app.template.is_some(),
+            ),
+        ],
+        theme,
+    );
 }
 
 fn render_dependencies(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
@@ -822,11 +843,12 @@ fn render_dependencies(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiStat
 
 fn render_patches(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
     let body = render_tabs(frame, area, ui, Screen::Patches, theme);
-    let narrow = body.width < 55;
+    let outer = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).split(body);
+    let narrow = outer[0].width < 55;
     let chunks = if narrow {
-        Layout::vertical([Constraint::Percentage(35), Constraint::Min(1)]).split(body)
+        Layout::vertical([Constraint::Percentage(35), Constraint::Min(1)]).split(outer[0])
     } else {
-        Layout::horizontal([Constraint::Percentage(42), Constraint::Min(1)]).split(body)
+        Layout::horizontal([Constraint::Percentage(42), Constraint::Min(1)]).split(outer[0])
     };
     let items: Vec<ListItem> = app
         .patches
@@ -863,6 +885,17 @@ fn render_patches(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, th
         PanelId::PatchPreview,
         " Patch preview ",
         &preview,
+        theme,
+    );
+    let has_patch = !app.patches.is_empty();
+    render_button_row(
+        frame,
+        outer[1],
+        ui,
+        &[
+            ("Apply patch", ButtonId::ApplyPatch, has_patch),
+            ("Revert patch", ButtonId::RevertPatch, has_patch),
+        ],
         theme,
     );
 }
@@ -966,6 +999,7 @@ fn render_build_log(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, 
         &app.build_logs,
         inner.width as usize,
         app.build_log_revision,
+        app.build_log_epoch,
     );
     let (errors, warnings) = ui.build_log.counts();
     let mode = if ui.build_log.follow {
@@ -989,7 +1023,11 @@ fn render_build_log(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, 
         .collect();
     let text = if lines.is_empty() {
         Text::from(Line::from(Span::styled(
-            "No live log. Select a package and phase, then press Enter or b.",
+            format!(
+                "No live log. Selected phase: {} — {}. Press Enter or b to build.",
+                app.selected_op().as_str(),
+                app.selected_op().description()
+            ),
             Style::default().fg(theme.muted),
         )))
     } else {
@@ -1174,7 +1212,7 @@ fn render_git(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme:
         (right[0], right[1])
     };
     let summary = format!(
-        "Branch          {}\nRemotes         {}\nChanges         {}\nRecent          {}\n\nCommands\n  :git status|diff|stage|commit|fetch|pull|push",
+        "Branch          {}\nRemotes         {}\nChanges         {}\nRecent          {}\n\nCommands\n  :git status|diff|stage|unstage|commit|branch|checkout|branch-new|fetch|pull|push|tag\n  :git push prefers a fork remote; :git pull merges into the current branch",
         app.git.branch,
         app.git.remotes.join(", "),
         app.git.changes.len(),
@@ -1227,7 +1265,8 @@ fn render_git(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme:
 fn render_settings(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
     let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).split(area);
     let text = format!(
-        "Theme           {}\nJobs            {}\nEditor          {}\nConfirm danger  {}\nCheck installed {}\nData directory  {}\n\nCommands\n  :theme dark|light · :jobs <n> · :editor <cmd>\n\nTheme key\n  t toggles dark/light while on Settings",
+        "VoidForge       {}\nTheme           {}\nJobs            {}\nEditor          {}\nConfirm danger  {}\nCheck installed {}\nData directory  {}\n\nCommands\n  :theme [dark|light|toggle]   (no argument toggles)\n  :jobs <1-64>\n  :editor <command>\n  :confirm [on|off]            (no argument toggles)\n  :check-installed [on|off]    (no argument toggles)\n\nTheme key\n  t toggles dark/light while on Settings\n\nEditor priority\n  saved setting -> $EDITOR -> micro",
+        crate::VERSION,
         app.settings.theme.as_str(),
         app.settings.jobs,
         app.settings.editor,
@@ -1258,9 +1297,13 @@ fn render_settings(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, t
 // ---- Overlays ------------------------------------------------------------
 
 fn render_help(frame: &mut Frame, area: Rect, _app: &App, ui: &mut UiState, theme: Theme) {
-    let popup = centered(area, 78, 78);
+    let popup = centered(area, 88, 88);
     frame.render_widget(Clear, popup);
-    let block = panel(" Help — ? or Esc to close ", theme, false);
+    let title = format!(
+        " Help — VoidForge {} · F1 / ? / Esc closes · j/k or PgUp/PgDn scroll ",
+        crate::VERSION
+    );
+    let block = panel(&title, theme, false);
     let inner = block.inner(popup);
     let text = help_text();
     ui.help.viewport = inner.height as usize;
@@ -1274,40 +1317,161 @@ fn render_help(frame: &mut Frame, area: Rect, _app: &App, ui: &mut UiState, them
 }
 
 fn help_text() -> String {
-    let mut text = String::new();
-    text.push_str("Navigation\n");
-    text.push_str("  Tab / Shift+Tab   focus next / previous panel\n");
-    text.push_str("  j / k or arrows   move or scroll\n");
-    text.push_str("  Home / End        beginning / end\n");
-    text.push_str("  PageUp / PageDown scroll by a viewport\n");
-    text.push_str("  Enter             activate selection\n");
-    text.push_str("  Esc               close overlay or message\n\n");
-    text.push_str("Actions\n");
-    text.push_str("  e edit template · v validate · b build selected\n");
-    text.push_str("  u check upstream for updates · x cancel · r refresh\n");
-    text.push_str("  t theme (Settings) · : command · / filter · Ctrl+K palette\n\n");
-    text.push_str("Mouse\n");
-    text.push_str("  Wheel scrolls the panel under the pointer.\n");
-    text.push_str("  Click a screen, list row, tab or button to activate it.\n\n");
-    text.push_str("Build Center\n");
-    text.push_str("  New output follows the tail automatically. Scrolling up\n");
-    text.push_str("  pauses follow; End resumes it. The title shows FOLLOW or\n");
-    text.push_str("  PAUSED and the live error/warning counts.\n\n");
-    text.push_str("Real workflow\n");
-    text.push_str("  2  :workspace add <void-packages path> or clone\n");
-    text.push_str("  3  :pkg new <name>, then e to edit the template\n");
-    text.push_str("  7  choose an xbps-src phase and press Enter\n");
-    text.push_str("  8  :template validate · :deps cycles · :diagnose last\n");
-    text.push_str("  6  :patch new <name> to create a package patch\n\n");
-    text.push_str("Commands\n");
-    text.push_str("  :help · :workspace add|clone|use|remove|validate|refresh\n");
-    text.push_str("  :pkg list|new|duplicate|rename|open\n");
-    text.push_str("  :build <phase> [pkg] · :build cancel · :build logs <index>\n");
-    text.push_str("  :source verify|download|extract|github <url>\n");
-    text.push_str("  :update check [name] · :update open\n");
-    text.push_str("  :git status|diff|stage|unstage|commit|checkout|fetch|pull|push\n");
-    text.push_str("  :release list|index|info <name> · :diagnose last|<id>\n");
-    text
+    format!(
+        r#"VoidForge {version} — complete in-app guide
+Visual package workshop for Void Linux
+
+GETTING STARTED
+  1. Register a void-packages tree:
+       :workspace add ~/void-packages
+     or clone one into ~/void-packages:
+       :workspace clone https://github.com/void-linux/void-packages.git
+  2. Select a package on screen 3 (Packages); filter with / or :filter.
+  3. Press 4 (Template) to inspect it; e edits, v validates.
+  4. Press 7 (Build Center), choose a phase (default pkg) and press Enter or b.
+  5. On failure VoidForge opens Diagnostics (8) with log evidence;
+     :diagnose last re-runs the analysis on the latest build.
+
+SCREENS (keys 1..9 and 0)
+  1 Dashboard    Host, resources, toolchain and recent build activity.
+  2 Workspaces   Registered repositories and details.
+  3 Packages     Browse srcpkgs; u checks upstream, b builds, e edits.
+  4 Template     Parsed variables, raw template, validation.
+                 Buttons: Edit template · Validate template.
+  5 Dependencies depends / makedepends / hostmakedepends / checkdepends;
+                 :deps cycles opens cycle findings in Diagnostics.
+  6 Patches      List and preview patches; buttons Apply patch · Revert patch.
+  7 Build Center Phases, live log, history and built .xbps outputs.
+  8 Diagnostics  Evidence-based findings from validation, cycles or logs.
+  9 Git & Repos  Working tree changes, diff, branch/remotes, Status/Diff/Stage.
+  0 Settings     Theme, jobs, editor, confirmations, installed checks.
+
+GLOBAL KEYS
+  Tab / Shift+Tab   focus next / previous panel
+  Arrows or j / k   move selection or scroll text
+  PgUp / PgDn       scroll by a page; Home / End jump
+  Enter             activate selection / run highlighted phase / load build log
+  Esc               close overlay or dismiss message
+  :                 open command line (see Commands below)
+  /                 filter packages
+  Ctrl+K            command palette (type to filter, Enter to run)
+  ? or F1           open or close this guide (scrollable)
+  1..9, 0           jump straight to a screen
+  e                 edit selected template (also works from Patches screen)
+  v                 validate selected template
+  b                 build selected package with highlighted phase
+  x                 cancel active build
+  u                 check upstream updates for selected package
+  r                 rescan workspace data (templates, builds, .xbps outputs)
+  t                 toggle dark/light theme while on Settings
+  q / Ctrl+C        quit (asks before quitting during an active build)
+
+MOUSE
+  Wheel scrolls the panel under the pointer. Click screens, tabs, list
+  rows, palette entries and buttons to activate them.
+
+COMMANDS
+  :help | :?                         open this guide
+  :view <screen>                     dashboard|workspaces|packages|template|
+                                     dependencies|patches|build|diagnostics|git|settings
+  :settings                          open Settings
+  :theme [dark|light|toggle]         change theme (no argument toggles)
+  :jobs <1-64>                       parallel jobs passed to xbps-src
+  :editor <command>                  external editor command (saved in database)
+  :confirm [on|off]                  confirm destructive actions (no arg toggles)
+  :check-installed [on|off]          check installed packages via xbps-query
+  :filter <text>                     filter package list (empty text clears)
+  :clear                             clear the status message
+  :workspace add <path>              register local void-packages tree
+  :workspace clone <url> [name]      clone into ~/<name> and register it
+  :workspace use <name|path>         switch active workspace
+  :workspace validate                validate tree (opens Diagnostics)
+  :workspace refresh                 update branch/remotes/validity and rescan
+  :workspace remove <name>           remove database entry (files stay on disk)
+  :pkg list                          open Packages
+  :pkg new <name>                    create template skeleton
+  :pkg duplicate <src> <dst>         copy package directory, rewrite pkgname
+  :pkg rename <old> <new>            move directory, rewrite pkgname
+  :pkg open <name>                   select package and open Template
+  :template edit | validate          edit or statically validate template
+  :deps | :deps cycles               dependency view or cycle analysis
+  :patch list                        open Patches
+  :patch new <name>.patch            create draft patch for selected package
+  :patch from-git <name>.patch [file]
+                                     save git diff (workspace or extracted source)
+                                     as patch; optional file limits the diff
+  :patch apply|revert <name.patch>   apply/reverse patch with backups
+  :patch remove <name.patch>         delete patch from srcpkgs/<pkg>/patches
+  :build                             open Build Center
+  :build <phase> [pkg]               bootstrap|binary-bootstrap|fetch|extract|
+                                     patch|configure|build|check|install|pkg|clean
+  :build logs [index]                load up to 5000 lines of a stored build log
+                                     (index 0 is the newest build)
+  :build cancel                      terminate the active build process group
+  :source verify                     verify local distfile checksums
+  :source download [index]           download a distfile with curl
+  :source extract [filename]         extract archive into builddir
+  :source github <url>               show latest GitHub release/tag
+  :diagnose last|<id>                analyze a stored build log
+  :git status | diff                 load a background snapshot, open Git screen
+  :git stage|unstage <path>          stage / unstage a path
+  :git commit <message...>           commit staged changes
+  :git branch | tag                  list branches or tags
+  :git checkout <branch>             switch branch (rescans workspace)
+  :git branch-new <name>             create and switch to a new branch
+  :git fetch [remote]                fetch remote (default: tracked, origin,
+                                     upstream, then fork)
+  :git pull [remote] [branch]        fetch and merge into the current branch
+  :git push [remote] [branch]        push changes (default prefers fork remote)
+  :release list                      list .xbps archives under hostdir/binpkgs
+                                     (recursively, including subdirectories)
+  :release index                     run xbps-rindex -a -f per output directory
+  :release info <name>               query package metadata with xbps-query
+  :update check [name]               compare template with upstream GitHub
+  :update open                       open package GitHub page in browser
+  :quit | :q                         exit VoidForge
+
+WORKFLOWS
+  New package
+    :pkg new foo -> screen 4 -> e -> fill template -> v -> :pkg open foo
+  Build and inspect
+    screen 3 select package -> screen 7 -> choose phase (default pkg) -> Enter/b
+    Failed builds jump to Diagnostics (8); press Enter on a finding for evidence.
+  Logs
+    screen 7 focus History and press Enter to load a stored log (up to 5000 lines).
+    Scrolling up pauses FOLLOW; End resumes tailing. The title shows E/W counts.
+  Patches
+    Edit extracted source (or workspace files), run :patch from-git fix.patch,
+    then :patch apply fix.patch. Existing files are backed up before changes.
+  Dependencies
+    screen 5 lists every declared dependency with repo/installed markers;
+    :deps cycles scans the whole workspace for possible runtime cycles.
+  Updates
+    screen 3 select package -> u; detail pane shows upstream status, latest
+    version, homepage, GitHub link and checksum validity. :update open opens browser.
+  Git and releases
+    screen 9 or :git status loads changes/diff in the background; use buttons or
+    :git stage <path>, :git commit <message>, :git push. Build pkg then use
+    :release list, :release index and :release info <name>.
+
+BUILD CENTER AND DIAGNOSTICS
+  xbps-src runs as your user (never with sudo) with -j <jobs>. Logs stream live
+  and keep the latest 5000 lines in memory; the full log is saved under the logs
+  directory. Failed builds automatically open Diagnostics with cited evidence
+  and line numbers. :template validate and :workspace validate place their
+  findings on the same Diagnostics screen.
+
+SETTINGS AND FILES
+  Settings live in ~/.local/share/voidforge/voidforge.sqlite3
+  ($XDG_DATA_HOME/voidforge when set). Editor priority: saved setting -> $EDITOR
+  -> micro. Build logs are stored under the data directory's logs folder.
+  VoidForge needs a real terminal (TTY) and is designed for Void Linux with
+  xbps-src, xbps-query, xbps-rindex, git, curl, tar and patch installed.
+  More documentation, including Persian guides, lives in README.md, READMEFA.md
+  and the docs/ directory of the repository.
+"#,
+        version = crate::VERSION
+    )
 }
 
 fn render_confirm(frame: &mut Frame, area: Rect, confirm: &crate::app::Confirm, theme: Theme) {
@@ -1704,5 +1868,59 @@ mod tests {
             .regions
             .iter()
             .all(|region| matches!(region.id, HitId::Panel(PanelId::Help))));
+    }
+
+    #[test]
+    fn template_and_patch_screens_expose_action_buttons() {
+        let mut app = App::test_new();
+        app.switch_screen_for_test(Screen::Template);
+        let mut ui = UiState::new(Screen::Template);
+        render_at(&app, &mut ui, 120, 40);
+        assert!(ui
+            .mouse
+            .regions
+            .iter()
+            .any(|region| region.id == HitId::Button(ButtonId::EditTemplate)));
+        assert!(ui
+            .mouse
+            .regions
+            .iter()
+            .any(|region| region.id == HitId::Button(ButtonId::ValidateTemplate)));
+
+        app.switch_screen_for_test(Screen::Patches);
+        let mut ui = UiState::new(Screen::Patches);
+        render_at(&app, &mut ui, 120, 40);
+        assert!(ui
+            .mouse
+            .regions
+            .iter()
+            .any(|region| region.id == HitId::Button(ButtonId::ApplyPatch)));
+        assert!(ui
+            .mouse
+            .regions
+            .iter()
+            .any(|region| region.id == HitId::Button(ButtonId::RevertPatch)));
+    }
+
+    #[test]
+    fn help_text_covers_version_two_features() {
+        let help = help_text();
+        assert!(help.contains(&format!("VoidForge {}", crate::VERSION)));
+        for needle in [
+            "F1",
+            "Edit template",
+            "Apply patch",
+            ":confirm",
+            ":check-installed",
+            ":patch from-git",
+            ":workspace clone",
+            ":theme [dark|light|toggle]",
+            ":build logs",
+            "branch-new",
+            "hostdir/binpkgs",
+            "5000",
+        ] {
+            assert!(help.contains(needle), "help missing {needle}");
+        }
     }
 }

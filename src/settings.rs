@@ -53,9 +53,14 @@ impl Settings {
             .and_then(|value| value.parse::<usize>().ok())
             .map(|value| value.clamp(1, 64))
             .unwrap_or_else(default_jobs);
+        // Priority: saved setting -> $EDITOR -> micro.
         let editor = db::get_setting(conn, "editor")?
-            .filter(|value| !value.is_empty())
-            .or_else(|| std::env::var("EDITOR").ok())
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                std::env::var("EDITOR")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            })
             .unwrap_or_else(|| "micro".to_string());
         let confirm_dangerous = db::get_setting(conn, "confirm_dangerous")?
             .map(|value| value == "true")

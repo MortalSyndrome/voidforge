@@ -54,6 +54,38 @@ const KNOWN_STYLES: &[&str] = &[
     "zig-build",
 ];
 
+fn valid_maintainer(value: &str) -> bool {
+    let Some(open) = value.rfind('<') else {
+        return false;
+    };
+    let Some(close) = value.rfind('>') else {
+        return false;
+    };
+    if open == 0 || close <= open + 1 || close + 1 != value.len() {
+        return false;
+    }
+    let name = value[..open].trim();
+    let email = &value[open + 1..close];
+    if name.is_empty() || email.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
+}
+
+fn valid_homepage(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.contains('$') {
+        return true;
+    }
+    trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("ftp://")
+        || trimmed.starts_with("git://")
+}
+
 fn build_style_exists(workspace: &Workspace, style: &str) -> bool {
     workspace
         .path
@@ -110,6 +142,63 @@ pub fn validate(info: &TemplateInfo, workspace: &Workspace) -> Vec<Finding> {
                 )
                 .at_line(*info.lines.get("revision").unwrap_or(&0)),
             );
+        } else if revision.trim() == "0" {
+            findings.push(
+                Finding::warning("zero revision", "revision normally starts at 1")
+                    .at_line(*info.lines.get("revision").unwrap_or(&0)),
+            );
+        }
+    }
+
+    if let Some(desc) = info.get("short_desc") {
+        let length = desc.chars().count();
+        if length > 72 {
+            findings.push(
+                Finding::warning(
+                    "short_desc is long",
+                    format!("short_desc is {length} characters; keep it at 72 or fewer"),
+                )
+                .at_line(*info.lines.get("short_desc").unwrap_or(&0)),
+            );
+        }
+    }
+
+    if let Some(maintainer) = info.get("maintainer") {
+        if !maintainer.trim().is_empty() && !valid_maintainer(maintainer) {
+            findings.push(
+                Finding::warning(
+                    "unusual maintainer format",
+                    "Use the form `Name <email@example.com>`",
+                )
+                .at_line(*info.lines.get("maintainer").unwrap_or(&0)),
+            );
+        }
+    }
+
+    if let Some(homepage) = info.get("homepage") {
+        if !homepage.trim().is_empty() && !valid_homepage(homepage) {
+            findings.push(
+                Finding::warning("unusual homepage", "homepage is normally an http(s):// URL")
+                    .at_line(*info.lines.get("homepage").unwrap_or(&0)),
+            );
+        }
+    }
+
+    let pkgname = info.get("pkgname").unwrap_or("").trim();
+    if let Some(directory) = info
+        .path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+    {
+        if !pkgname.is_empty() && directory != pkgname {
+            findings.push(
+                Finding::warning(
+                    "pkgname does not match directory",
+                    format!("template is in srcpkgs/{directory} but pkgname is {pkgname}"),
+                )
+                .at_line(*info.lines.get("pkgname").unwrap_or(&0)),
+            );
         }
     }
 
@@ -157,6 +246,22 @@ pub fn validate(info: &TemplateInfo, workspace: &Workspace) -> Vec<Finding> {
                     .at_line(*info.lines.get("checksum").unwrap_or(&0)),
                 );
             }
+            let declared = info.list("distfiles").len();
+            let checksums = checksum
+                .split_whitespace()
+                .filter(|token| !token.contains('$'))
+                .count();
+            if declared > 1 && checksums > 0 && checksums != declared {
+                findings.push(
+                    Finding::warning(
+                        "checksum count mismatch",
+                        format!(
+                            "{declared} distfiles are declared but {checksums} checksum(s) are present"
+                        ),
+                    )
+                    .at_line(*info.lines.get("checksum").unwrap_or(&0)),
+                );
+            }
         }
     } else if !checksum.is_empty() {
         // R-cran templates get their distfiles from the build style, so the
@@ -179,6 +284,19 @@ pub fn validate(info: &TemplateInfo, workspace: &Workspace) -> Vec<Finding> {
             "unresolved variable",
             "version still contains a shell variable after expansion",
         ));
+    }
+    for field in ["pkgname", "distfiles", "checksum", "homepage"] {
+        if let Some(value) = info.get(field) {
+            if value.contains('$') {
+                findings.push(
+                    Finding::warning(
+                        "unresolved variable",
+                        format!("{field} still contains `$` after static expansion"),
+                    )
+                    .at_line(*info.lines.get(field).unwrap_or(&0)),
+                );
+            }
+        }
     }
 
     let mut seen: HashSet<String> = HashSet::new();

@@ -267,6 +267,27 @@ impl BuildOp {
             Self::Clean,
         ]
     }
+
+    /// Index of the `pkg` phase, the sensible default for day-to-day builds.
+    pub fn default_index() -> usize {
+        9
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::Bootstrap => "Build a clean bootstrap chroot",
+            Self::BinaryBootstrap => "Create a bootstrapped chroot from binaries",
+            Self::Fetch => "Download distfiles",
+            Self::Extract => "Extract distfiles into the build directory",
+            Self::Patch => "Apply patches from srcpkgs",
+            Self::Configure => "Run the configure step",
+            Self::Build => "Compile the package",
+            Self::Check => "Run the test suite",
+            Self::Install => "Install into the fake destdir",
+            Self::Package => "Create the .xbps binary package",
+            Self::Clean => "Remove build artifacts for the package",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -303,6 +324,8 @@ pub struct OutputPackage {
     pub path: PathBuf,
     pub size: u64,
     pub version: String,
+    /// Directory under `hostdir/binpkgs`, or "." for the repository root.
+    pub location: String,
 }
 
 /// Whether a package's template version is behind its upstream release.

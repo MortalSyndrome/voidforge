@@ -238,6 +238,36 @@ fn patches_git_metadata_and_release_listing() {
     assert_eq!(built[0].path, output);
 }
 
+#[test]
+fn cli_version_help_and_unknown_argument() {
+    let bin = env!("CARGO_BIN_EXE_voidforge");
+
+    let version = Command::new(bin).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    let stdout = String::from_utf8_lossy(&version.stdout);
+    assert!(
+        stdout.contains(&format!("VoidForge {}", env!("CARGO_PKG_VERSION"))),
+        "unexpected version output: {stdout}"
+    );
+
+    for flag in ["--help", "-h", "help"] {
+        let help = Command::new(bin).arg(flag).output().unwrap();
+        assert!(help.status.success(), "help failed for {flag}");
+        let stdout = String::from_utf8_lossy(&help.stdout);
+        assert!(stdout.contains("Usage:"));
+        assert!(stdout.contains("--version"));
+        assert!(stdout.contains("F1"));
+    }
+
+    let unknown = Command::new(bin)
+        .arg("--definitely-not-a-flag")
+        .output()
+        .unwrap();
+    assert_eq!(unknown.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert!(stderr.contains("unknown argument"));
+}
+
 #[cfg(unix)]
 #[test]
 fn build_manager_invokes_xbps_src_and_streams_logs() {

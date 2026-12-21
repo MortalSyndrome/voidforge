@@ -51,6 +51,17 @@ pub fn for_package(
     check_installed: bool,
 ) -> Result<Vec<Dependency>> {
     let repo = repository_names(workspace);
+    for_package_with_repo(info, check_installed, &repo)
+}
+
+/// Like [`for_package`], but reuses a precomputed set of repository package
+/// names. The UI calls this on every selection change, so it must not rescan
+/// all of `srcpkgs` each time.
+pub fn for_package_with_repo(
+    info: &TemplateInfo,
+    check_installed: bool,
+    repo: &HashSet<String>,
+) -> Result<Vec<Dependency>> {
     let installed = if check_installed {
         installed_packages()
     } else {
