@@ -1,8 +1,6 @@
 <div align="center">
 
-<img src="banner.png" alt="VoidForge" width="100%">
-
-<img src="voidforge-icon.png" alt="VoidForge icon" width="96">
+<img src="banner.svg" alt="VoidForge — the visual package workshop for Void Linux" width="100%">
 
 # VoidForge
 
@@ -10,7 +8,7 @@
 
 A native Rust terminal workspace for package development, real builds, diagnostics and repository maintenance.
 
-[![CI](https://github.com/MortalSyndrome/voidforge/actions/workflows/ci.yml/badge.svg)](https://github.com/MortalSyndrome/voidforge/actions/workflows/ci.yml)
+[![CI](https://github.com/MortalSyndrome/voidforge/actions/workflows/ci.yml/badge.svg?style=flat-square)](https://github.com/MortalSyndrome/voidforge/actions/workflows/ci.yml)
 ![MIT](https://img.shields.io/badge/LICENSE-MIT-2EA043?style=flat-square)
 ![Rust](https://img.shields.io/badge/RUST-1.89%2B-2EA043?style=flat-square)
 ![Void Linux](https://img.shields.io/badge/TARGET-VOID_LINUX-2EA043?style=flat-square)
@@ -18,11 +16,29 @@ A native Rust terminal workspace for package development, real builds, diagnosti
 
 **Rust · Ratatui · Crossterm · SQLite · xbps-src**
 
-[Features](#features) · [Installation](#installation) · [Getting Started](#getting-started) · [Commands](#command-reference) · [Persian Quickstart](docs/quickstart-fa.md) · [راهنمای فارسی](READMEFA.md)
+[Features](#features) · [Installation](#installation) · [Getting Started](#getting-started) · [Commands](#command-reference) · [Releases](https://github.com/MortalSyndrome/voidforge/releases/latest) · [Persian Quickstart](docs/quickstart-fa.md) · [راهنمای فارسی](READMEFA.md)
 
 </div>
 
 ---
+
+## Table of Contents
+
+- [About](#about)
+- [Project Status](#project-status)
+- [What's New in 2.0.0](#whats-new-in-200)
+- [Features](#features)
+- [Performance and Reliability](#performance-and-reliability)
+- [Installation](#installation)
+- [Getting Started](#getting-started)
+- [Screens and Navigation](#screens-and-navigation)
+- [Command Reference](#command-reference)
+- [Storage](#storage)
+- [Safety and Limitations](#safety-and-limitations)
+- [Troubleshooting](#troubleshooting)
+- [Development and Testing](#development-and-testing)
+- [Roadmap](#roadmap)
+- [License](#license)
 
 ## About
 
@@ -36,7 +52,7 @@ VoidForge reads real `srcpkgs` templates from disk, runs official `xbps-src` pha
 
 ## Project Status
 
-**Stable release · Version 2.0.0**
+**Stable release · Version 2.0.0** — see the [latest release](https://github.com/MortalSyndrome/voidforge/releases/latest) and the [changelog](CHANGELOG.md).
 
 Version 2 is the “make it magical” release: every known 1.x bug was fixed, rough edges were removed, the interface became simpler, and a complete guide now lives inside the application itself.
 
