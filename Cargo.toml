@@ -1,6 +1,6 @@
 [package]
 name = "voidforge"
-version = "2.0.0"
+version = "2.1.0"
 description = "The Visual Package Workshop for Void Linux — terminal edition"
 license = "MIT"
 readme = "README.md"
@@ -23,6 +23,7 @@ ratatui = "0.30"
 crossterm = "0.29"
 rusqlite = { version = "0.43", features = ["bundled"] }
 sysinfo = "0.37"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 regex = "1"

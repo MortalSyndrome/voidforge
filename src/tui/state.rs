@@ -83,6 +83,7 @@ pub enum PanelId {
     Help,
     Confirm,
     Palette,
+    Inspect,
 }
 
 impl PanelId {
@@ -116,6 +117,7 @@ impl PanelId {
             PanelId::Help => "Help",
             PanelId::Confirm => "Confirm",
             PanelId::Palette => "Palette",
+            PanelId::Inspect => "Output",
         }
     }
 
@@ -133,6 +135,7 @@ impl PanelId {
                 | PanelId::Settings
                 | PanelId::Help
                 | PanelId::BuildLog
+                | PanelId::Inspect
         )
     }
 }
@@ -660,6 +663,8 @@ pub struct UiState {
     pub mouse: MouseState,
     pub palette: PaletteState,
     pub help: ScrollState,
+    pub inspect: ScrollState,
+    pub wizard: ScrollState,
     pub command_cursor: usize,
     pub last_screen: Screen,
     pub width: u16,
@@ -676,6 +681,8 @@ impl UiState {
             mouse: MouseState::default(),
             palette: PaletteState::default(),
             help: ScrollState::default(),
+            inspect: ScrollState::default(),
+            wizard: ScrollState::default(),
             command_cursor: 0,
             last_screen: screen,
             width: 0,

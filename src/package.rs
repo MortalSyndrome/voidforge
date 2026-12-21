@@ -288,11 +288,16 @@ fn expand_variables(vars: HashMap<String, String>) -> HashMap<String, String> {
 
 pub fn parse_template(path: &Path) -> Result<TemplateInfo> {
     let raw = fs::read_to_string(path)?;
+    parse_template_text(path, &raw)
+}
+
+/// Parse template text that is already in memory (used by the built-in editor
+/// for live validation before anything is written to disk).
+pub fn parse_template_text(path: &Path, raw: &str) -> Result<TemplateInfo> {
     if raw.len() > 2_000_000 {
         return Err(invalid("template is unexpectedly large"));
     }
-
-    let logical = logical_lines(&raw);
+    let logical = logical_lines(raw);
     let mut vars = HashMap::new();
     let mut line_map: HashMap<String, usize> = HashMap::new();
     for (line_number, key, value) in assignments_from_logical(&logical) {
@@ -308,7 +313,7 @@ pub fn parse_template(path: &Path) -> Result<TemplateInfo> {
     vars = expand_variables(vars);
     Ok(TemplateInfo {
         path: path.to_path_buf(),
-        raw,
+        raw: raw.to_string(),
         vars,
         lines: line_map,
         functions,

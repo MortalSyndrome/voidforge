@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.1.0 — 2026-12-21
+
+The “package workshop, complete” release: guided updates, a built-in template and patch editor, and a real quality/testing toolkit — all still running the official Void Linux tools.
+
+### Highlights
+
+- **Guided update wizard** (`U`, `:update wizard [pkg]`, or palette): discovers new versions from the GitHub API, `xbps-src update-check` and manual input; shows a full preview (new version, `revision=1`, rewritten distfiles with `${version}`/`URL>filename` handling, fresh checksums); downloads distfiles in the background and computes SHA-256 hashes (including `@` content checksums and multi-file checksums); applies changes with a backup under `hostdir/voidforge/backups`, preserving comments and functions; then runs `xlint`, static validation, `xbps-src fetch`, `extract` and `patch` (with the persisted build flags) and starts a `-Q pkg` build.
+- **Wizard recovery**: a failed stage opens Diagnostics with the real findings and log line numbers; `u` restores the backup; `c` commits with the standard `pkgname: update to x.y.z` message; `p` re-prepares; `r`/`Ctrl+R` runs discovery again.
+- **Built-in editor** (`E`, `:template studio [pkg]`, or palette): raw text buffer with live validation, undo/redo (`Ctrl+Z`/`Ctrl+Y`), search (`Ctrl+F`), cursor navigation and save (`Ctrl+S`/`F5`, automatic backup of the previous version); form mode for common template fields (version, revision, `short_desc`, maintainer, license, homepage, distfiles, checksum, depends*, `build_style`, options and more); snippet palette for subpackages, hooks, alternatives, `shlib_provides`, `provides`, `replaces` and options; patch editing with context-aware snippets (`F2` cycles Raw → Form → Snippets for templates, Raw → Snippets for patches).
+- **Quality and testing toolkit** (`l` on a template, `:lint [staged] [pkg]`): runs `xlint` (working tree or `:pkg` git-index-staged template) and maps every finding to its line number on Diagnostics together with automatic static checks of common template issues.
+- **Persisted build flags** (`:flags`, palette): `-Q`, `-K`, `-f`, `-g`, `-o <option>`, `-m <masterdir>`, `-a <arch>`, `-t`, `-r <repo>` stored as JSON in settings and passed to every real `xbps-src` run before the target. `:flags clear` resets them.
+- **xbps query and inspection** (`:xbps …`): `show`, `show-files`, `show-options`, `show-deps`, `show-makedepends`, `show-shlib-provides`, `show-shlib-requires`, `show-avail`, `consistency-check`, `inspect [pkg|file.xbps]` (decompresses the zstd `.xbps` archive and reports metadata), and `install-test [pkg]` (a local install simulation in an isolated sandbox, cleaned up afterwards).
+- **New palette entries** for the wizard, built-in editor, `xlint`, build flags, `xbps` queries and inspection.
+
+### Quality gate
+
+- 99 unit tests and 7 integration tests pass, covering the wizard rewrite/preview/checksum/apply/restore flow, stage ordering with flags and validation errors stopping before fetch, built-in editor buffers/snippets/search/save, xlint finding mapping, inspect report parsing, flags persistence, overlay key handling and rendering at multiple terminal sizes.
+
 ## 2.0.0 — 2026-12-19
 
 The “simpler and more magical” release: every known 1.x bug fixed, rough edges removed, and a complete guide built into the application.

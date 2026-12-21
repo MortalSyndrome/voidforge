@@ -13,13 +13,14 @@ use crate::db::{self, Db};
 use crate::error::{invalid, Result};
 use crate::events::{NoticeLevel, UiEvent};
 use crate::models::{
-    BuildOp, BuildRecord, Dependency, Finding, GitSnapshot, HostInfo, OutputPackage, PackageEntry,
-    Severity, SystemMetrics, TemplateInfo, ToolStatus, Workspace,
+    BuildFlags, BuildOp, BuildRecord, CheckMode, Dependency, Finding, GitSnapshot, HostInfo,
+    OutputPackage, PackageEntry, Severity, SystemMetrics, TemplateInfo, ToolStatus, Workspace,
 };
 use crate::settings::{Settings, ThemeName};
 use crate::system::{self, ToolScope};
 use crate::{
-    deps, diagnostics, git, package, patches, release, source, template, update, workspace,
+    deps, diagnostics, editor, git, inspect, lint, package, patches, release, source, template,
+    update, wizard, workspace,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +106,175 @@ pub enum KeyOutcome {
     Edit(PathBuf),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WizardFocus {
+    Version,
+    Candidates,
+    Preview,
+}
+
+/// UI state for the interactive update wizard.
+#[derive(Clone, Debug)]
+pub struct WizardState {
+    pub open: bool,
+    pub package: String,
+    pub template_path: Option<PathBuf>,
+    pub old_version: String,
+    pub old_revision: String,
+    pub version_input: String,
+    pub cursor: usize,
+    pub candidates: Vec<wizard::VersionCandidate>,
+    pub selected_candidate: usize,
+    pub notes: Vec<String>,
+    pub discovery_running: bool,
+    pub prepare_running: bool,
+    pub plan: Option<wizard::UpdatePlan>,
+    pub error: Option<String>,
+    pub applied_version: Option<String>,
+    pub applied_commit: Option<String>,
+    pub staging: bool,
+    pub focus: WizardFocus,
+    pub discovery_id: u64,
+    pub prepare_id: u64,
+    pub stage_id: u64,
+    pub last_workspace: Option<Workspace>,
+}
+
+impl Default for WizardState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            package: String::new(),
+            template_path: None,
+            old_version: String::new(),
+            old_revision: String::new(),
+            version_input: String::new(),
+            cursor: 0,
+            candidates: Vec::new(),
+            selected_candidate: 0,
+            notes: Vec::new(),
+            discovery_running: false,
+            prepare_running: false,
+            plan: None,
+            error: None,
+            applied_version: None,
+            applied_commit: None,
+            staging: false,
+            focus: WizardFocus::Version,
+            discovery_id: 0,
+            prepare_id: 0,
+            stage_id: 0,
+            last_workspace: None,
+        }
+    }
+}
+
+impl WizardState {
+    pub fn reset(
+        &mut self,
+        package: &str,
+        template_path: PathBuf,
+        old_version: &str,
+        old_revision: &str,
+    ) {
+        *self = Self {
+            open: true,
+            package: package.to_string(),
+            template_path: Some(template_path),
+            old_version: old_version.to_string(),
+            old_revision: old_revision.to_string(),
+            version_input: old_version.to_string(),
+            cursor: old_version.chars().count(),
+            ..Self::default()
+        };
+    }
+
+    pub fn byte_cursor(&self) -> usize {
+        self.version_input
+            .char_indices()
+            .nth(self.cursor)
+            .map(|(index, _)| index)
+            .unwrap_or(self.version_input.len())
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        let byte = self.byte_cursor();
+        self.version_input.insert(byte, ch);
+        self.cursor += 1;
+        self.plan = None;
+        self.applied_version = None;
+        self.applied_commit = None;
+        self.error = None;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let start = self
+            .version_input
+            .char_indices()
+            .nth(self.cursor - 1)
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        let end = self.byte_cursor();
+        self.version_input.replace_range(start..end, "");
+        self.cursor -= 1;
+        self.plan = None;
+        self.applied_version = None;
+        self.applied_commit = None;
+        self.error = None;
+    }
+
+    pub fn left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    pub fn right(&mut self) {
+        if self.cursor < self.version_input.chars().count() {
+            self.cursor += 1;
+        }
+    }
+
+    pub fn home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn end(&mut self) {
+        self.cursor = self.version_input.chars().count();
+    }
+
+    pub fn set_version(&mut self, version: &str) {
+        self.version_input = version.to_string();
+        self.cursor = version.chars().count();
+        self.plan = None;
+        self.error = None;
+        self.applied_version = None;
+        self.applied_commit = None;
+    }
+
+    pub fn next_focus(&mut self, delta: isize) {
+        let order = [
+            WizardFocus::Version,
+            WizardFocus::Candidates,
+            WizardFocus::Preview,
+        ];
+        let current = order
+            .iter()
+            .position(|item| *item == self.focus)
+            .unwrap_or(0) as isize;
+        let next = (current + delta).rem_euclid(order.len() as isize) as usize;
+        self.focus = order[next];
+    }
+}
+
+/// A scrollable text overlay for `xbps-src` query and inspection output.
+#[derive(Clone, Debug)]
+pub struct InspectView {
+    pub title: String,
+    pub text: String,
+}
+
 pub struct App {
     pub database: Db,
     pub settings: Settings,
@@ -170,6 +340,16 @@ pub struct App {
     pub updates: HashMap<String, crate::models::UpdateInfo>,
     /// Whether an update check is currently running in the background.
     pub update_loading: bool,
+    /// Built-in template/patch editor session.
+    pub editor: Option<editor::EditorSession>,
+    /// Second Esc discards unsaved editor changes.
+    pub editor_discard_armed: bool,
+    /// Interactive update wizard state.
+    pub wizard: WizardState,
+    /// Last template backup created by the update wizard (for undo).
+    pub last_backup: Option<wizard::Backup>,
+    /// Output overlay for xbps-src queries and .xbps inspection.
+    pub inspect: Option<InspectView>,
 }
 
 impl App {
@@ -234,6 +414,11 @@ impl App {
             repo_cache: None,
             updates: HashMap::new(),
             update_loading: false,
+            editor: None,
+            editor_discard_armed: false,
+            wizard: WizardState::default(),
+            last_backup: None,
+            inspect: None,
         };
         if !app.workspaces.is_empty() {
             app.active_ws = Some(0);
@@ -826,6 +1011,511 @@ impl App {
         Ok(format!("opened {url}"))
     }
 
+    // ---- Built-in editor ---------------------------------------------------
+
+    /// Open the selected package's template in the built-in editor.
+    pub fn open_template_editor(&mut self) -> Result<String> {
+        let (ws, pkg, _) = self.selected_template()?;
+        let path = pkg.path.join("template");
+        let session = editor::EditorSession::open_template(&ws, &pkg.name, &path)?;
+        self.editor = Some(session);
+        self.editor_discard_armed = false;
+        self.screen = Screen::Template;
+        Ok(format!("editing {} in the built-in editor", path.display()))
+    }
+
+    /// Open a patch in the built-in editor. `name` defaults to the selected
+    /// patch on the Patches screen.
+    pub fn open_patch_editor(&mut self, name: Option<String>) -> Result<String> {
+        let (ws, pkg, _) = self.selected_template()?;
+        let patch_name = match name {
+            Some(name) => name,
+            None => self
+                .patches
+                .get(self.patch_index)
+                .and_then(|path| path.file_name())
+                .and_then(|value| value.to_str())
+                .map(str::to_string)
+                .ok_or_else(|| invalid("no patch selected"))?,
+        };
+        let path = patches::patch_path(&ws, &pkg.name, &patch_name)?;
+        if !path.is_file() {
+            return Err(invalid(format!("patch not found: {patch_name}")));
+        }
+        let session = editor::EditorSession::open_patch(&pkg.name, &path)?;
+        self.editor = Some(session);
+        self.editor_discard_armed = false;
+        Ok(format!("editing {} in the built-in editor", path.display()))
+    }
+
+    pub fn close_editor(&mut self, force: bool) -> Result<String> {
+        let Some(session) = self.editor.as_ref() else {
+            return Ok(String::new());
+        };
+        if session.dirty && !force && !self.editor_discard_armed {
+            self.editor_discard_armed = true;
+            let message = "unsaved changes — press Esc again to discard or Ctrl+S to save";
+            if let Some(session) = self.editor.as_mut() {
+                session.message = Some(message.into());
+            }
+            return Ok("unsaved changes".into());
+        }
+        let package = session.package.clone();
+        self.editor = None;
+        self.editor_discard_armed = false;
+        if self
+            .selected_package()
+            .is_some_and(|pkg| pkg.name == package)
+        {
+            self.reload_selected_template();
+        }
+        Ok("editor closed".into())
+    }
+
+    /// Save the editor buffer to disk (with a timestamped backup).
+    pub fn editor_save(&mut self) -> Result<String> {
+        let ws = self.workspace_mut()?;
+        let Some(session) = self.editor.as_mut() else {
+            return Err(invalid("no editor session open"));
+        };
+        let backup = session.save(&ws)?;
+        let package = session.package.clone();
+        let message = match backup {
+            Some(path) => format!(
+                "saved {} — backup {}",
+                session.path.display(),
+                path.display()
+            ),
+            None => format!("saved {}", session.path.display()),
+        };
+        if let Some(session) = self.editor.as_mut() {
+            session.message = Some(message.clone());
+        }
+        self.editor_discard_armed = false;
+        self.notify(NoticeLevel::Success, message.clone());
+        if self
+            .selected_package()
+            .is_some_and(|pkg| pkg.name == package)
+        {
+            self.reload_selected_template();
+        }
+        Ok(message)
+    }
+
+    /// Run `xlint` on the open template (or the selected template) and show
+    /// line-numbered findings on Diagnostics.
+    pub fn lint_template(&mut self, staged: bool, package: Option<String>) -> Result<String> {
+        let ws = self
+            .active_workspace()
+            .cloned()
+            .ok_or_else(|| invalid("no active workspace"))?;
+        let target = match (staged, package.clone()) {
+            (true, None) => lint::LintTarget::AllStaged,
+            (true, Some(_)) => lint::LintTarget::Staged,
+            (false, _) => lint::LintTarget::Template,
+        };
+        let pkgname = match package {
+            Some(name) => name,
+            None => {
+                self.selected_package()
+                    .ok_or_else(|| invalid("no package selected"))?
+                    .name
+            }
+        };
+        let messages = lint::run(&ws.path, &pkgname, target)?;
+        let heading = match target {
+            lint::LintTarget::Template => format!("xlint srcpkgs/{pkgname}/template"),
+            lint::LintTarget::Staged => format!("xlint :{pkgname}"),
+            lint::LintTarget::AllStaged => "xlint :".to_string(),
+        };
+        let count = messages.len();
+        self.findings = lint::findings(&messages, &heading);
+        self.findings.extend(template_auto_findings(&ws, &pkgname));
+        self.diagnostic_index = 0;
+        self.screen = Screen::Diagnostics;
+        self.notify(
+            if count == 0 {
+                NoticeLevel::Success
+            } else {
+                NoticeLevel::Warning
+            },
+            format!("{heading}: {count} finding(s)"),
+        );
+        Ok(format!("{heading}: {count} finding(s)"))
+    }
+
+    // ---- Update wizard -----------------------------------------------------
+
+    /// Open the guided update wizard for `package` (default: selected).
+    pub fn open_update_wizard(&mut self, package: Option<String>) -> Result<String> {
+        let (ws, pkg, info) = match package {
+            Some(name) => {
+                let ws = self
+                    .active_workspace()
+                    .cloned()
+                    .ok_or_else(|| invalid("no active workspace"))?;
+                let pkg = self
+                    .packages
+                    .iter()
+                    .find(|item| item.name == name)
+                    .cloned()
+                    .ok_or_else(|| invalid(format!("package not found: {name}")))?;
+                let info = package::parse_template(&pkg.path.join("template"))?;
+                (ws, pkg, info)
+            }
+            None => self.selected_template()?,
+        };
+        let old_version = info.version().unwrap_or("").to_string();
+        let old_revision = info.get("revision").unwrap_or("").to_string();
+        let template_path = pkg.path.join("template");
+        self.wizard
+            .reset(&pkg.name, template_path, &old_version, &old_revision);
+        self.wizard.last_workspace = Some(ws);
+        self.wizard_start_discovery();
+        Ok(format!("update wizard opened for {}", pkg.name))
+    }
+
+    /// Spawn background version discovery (GitHub API + update-check).
+    pub fn wizard_start_discovery(&mut self) {
+        if !self.wizard.open || self.wizard.discovery_running {
+            return;
+        }
+        let Some(ws) = self.wizard.last_workspace.clone() else {
+            return;
+        };
+        let Some(path) = self.wizard.template_path.clone() else {
+            return;
+        };
+        let Ok(info) = package::parse_template(&path) else {
+            self.wizard.error = Some("could not parse the template".into());
+            return;
+        };
+        self.wizard.discovery_id += 1;
+        let request = self.wizard.discovery_id;
+        let package = self.wizard.package.clone();
+        self.wizard.discovery_running = true;
+        self.wizard.notes.clear();
+        let tx = self.builds_manager.event_sender();
+        thread::spawn(move || {
+            let (candidates, notes) = wizard::discover(&ws, &info);
+            let _ = tx.send(UiEvent::WizardDiscovered {
+                request,
+                package,
+                candidates,
+                notes,
+            });
+        });
+    }
+
+    /// Prepare the update plan in the background: rewrite URLs, download the
+    /// new distfiles and compute checksums.
+    pub fn wizard_prepare(&mut self) -> Result<String> {
+        if !self.wizard.open {
+            return Err(invalid("update wizard is not open"));
+        }
+        if self.wizard.prepare_running || self.wizard.staging {
+            return Err(invalid("the wizard is already busy"));
+        }
+        let version = self.wizard.version_input.trim().to_string();
+        if version.is_empty() || version.contains(char::is_whitespace) {
+            return Err(invalid("enter a single non-empty version"));
+        }
+        let ws = self
+            .wizard
+            .last_workspace
+            .clone()
+            .or_else(|| self.active_workspace().cloned())
+            .ok_or_else(|| invalid("no active workspace"))?;
+        let path = self
+            .wizard
+            .template_path
+            .clone()
+            .ok_or_else(|| invalid("no template selected"))?;
+        let info = package::parse_template(&path)?;
+        self.wizard.prepare_id += 1;
+        let request = self.wizard.prepare_id;
+        let package = self.wizard.package.clone();
+        self.wizard.prepare_running = true;
+        self.wizard.error = None;
+        let tx = self.builds_manager.event_sender();
+        let thread_package = package.clone();
+        let thread_version = version.clone();
+        thread::spawn(move || {
+            let result = wizard::prepare(&ws.path, &info, &thread_version)
+                .map_err(|error| error.to_string());
+            let _ = tx.send(UiEvent::WizardPrepared {
+                request,
+                package: thread_package,
+                version: thread_version,
+                result,
+            });
+        });
+        Ok(format!("preparing update plan for {package} {version}..."))
+    }
+
+    /// Write the prepared update to disk (creating a backup first).
+    pub fn wizard_apply(&mut self) -> Result<String> {
+        let ws = self
+            .wizard
+            .last_workspace
+            .clone()
+            .or_else(|| self.active_workspace().cloned())
+            .ok_or_else(|| invalid("no active workspace"))?;
+        let plan = self
+            .wizard
+            .plan
+            .clone()
+            .ok_or_else(|| invalid("prepare the update plan first"))?;
+        let backup = wizard::apply_plan(&ws, &plan)?;
+        self.last_backup = Some(backup);
+        self.wizard.applied_version = Some(plan.new_version.clone());
+        self.wizard.staging = true;
+        self.wizard.error = None;
+        self.wizard.stage_id += 1;
+        let request = self.wizard.stage_id;
+        let package = plan.package.clone();
+        let version = plan.new_version.clone();
+        let log_dir = self.settings.log_dir()?;
+        std::fs::create_dir_all(&log_dir)?;
+        let log_path = log_dir.join(format!(
+            "wizard-{}-{}.log",
+            package,
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        ));
+        let flags = self.settings.build_flags.clone();
+        let thread_workspace = ws.clone();
+        let tx = self.builds_manager.event_sender();
+        let thread_package = package.clone();
+        let thread_version = version.clone();
+        thread::spawn(move || {
+            let outcome =
+                wizard::run_prepare_stages(&thread_workspace, &thread_package, &flags, &log_path);
+            let _ = tx.send(UiEvent::WizardStages {
+                request,
+                package: thread_package,
+                version: thread_version,
+                log_path,
+                outcome,
+            });
+        });
+        self.reload_selected_template();
+        Ok(format!(
+            "applied {package} {version}; running fetch, extract and patch..."
+        ))
+    }
+
+    /// Restore the template from the wizard's backup.
+    pub fn wizard_undo(&mut self) -> Result<String> {
+        let backup = self
+            .last_backup
+            .clone()
+            .ok_or_else(|| invalid("no wizard backup available"))?;
+        wizard::restore_backup(&backup)?;
+        self.last_backup = None;
+        self.wizard.plan = None;
+        self.wizard.applied_version = None;
+        self.wizard.error = None;
+        self.wizard.staging = false;
+        if self
+            .selected_package()
+            .is_some_and(|pkg| pkg.name == backup.package)
+        {
+            self.reload_selected_template();
+        }
+        Ok(format!(
+            "restored {} (was {} {}) from {}",
+            backup.template_path.display(),
+            backup.package,
+            backup.old_version,
+            backup.backup_path.display()
+        ))
+    }
+
+    /// Commit the updated template with the standard
+    /// `pkgname: update to x.y.z` message.
+    pub fn wizard_commit(&mut self) -> Result<String> {
+        let ws = self
+            .wizard
+            .last_workspace
+            .clone()
+            .or_else(|| self.active_workspace().cloned())
+            .ok_or_else(|| invalid("no active workspace"))?;
+        let package = self.wizard.package.clone();
+        let version = self
+            .wizard
+            .applied_version
+            .clone()
+            .or_else(|| {
+                self.wizard
+                    .plan
+                    .as_ref()
+                    .map(|plan| plan.new_version.clone())
+            })
+            .ok_or_else(|| invalid("nothing has been applied yet"))?;
+        let relative = format!("srcpkgs/{package}/template");
+        git::stage(&ws.path, &relative)?;
+        let message = wizard::commit_message(&package, &version);
+        let output = git::commit(&ws.path, &message)?;
+        self.wizard.applied_commit = Some(message.clone());
+        let _ = db::record_git(
+            self.database.conn(),
+            Some(ws.id),
+            "commit",
+            &message,
+            "success",
+        );
+        self.spawn_git_snapshot();
+        Ok(output
+            .lines()
+            .next()
+            .unwrap_or("commit created")
+            .to_string())
+    }
+
+    // ---- xbps-src queries and package inspection ----------------------------
+
+    /// Run one of the read-only `xbps-src` query targets for a package and
+    /// show the output in the inspect overlay.
+    pub fn run_xbps_query(&mut self, target: &str, package: Option<String>) -> Result<String> {
+        let ws = self
+            .active_workspace()
+            .cloned()
+            .ok_or_else(|| invalid("no active workspace"))?;
+        let pkgname = match package {
+            Some(name) => name,
+            None => {
+                self.selected_package()
+                    .ok_or_else(|| invalid("no package selected"))?
+                    .name
+            }
+        };
+        let executable = ws.path.join("xbps-src");
+        if !executable.is_file() {
+            return Err(invalid("xbps-src not found in the workspace"));
+        }
+        let flags = self.settings.build_flags.clone();
+        let mut args = vec!["-j".to_string(), "1".to_string()];
+        args.extend(flags.args());
+        args.push(target.to_string());
+        args.push(pkgname.clone());
+        let output = Command::new(&executable)
+            .current_dir(&ws.path)
+            .args(&args)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let mut text = String::new();
+        text.push_str(&format!(
+            "$ xbps-src {} {target} {pkgname}\n\n",
+            flags.describe()
+        ));
+        if stdout.trim().is_empty() {
+            text.push_str("(no output)\n");
+        } else {
+            text.push_str(stdout.trim_end());
+            text.push('\n');
+        }
+        if !stderr.trim().is_empty() {
+            text.push_str("\nstderr\n");
+            text.push_str(stderr.trim_end());
+            text.push('\n');
+        }
+        if !output.status.success() {
+            text.push_str(&format!("\nexit status: {:?}\n", output.status.code()));
+        }
+        self.inspect = Some(InspectView {
+            title: format!("xbps-src {target} {pkgname}"),
+            text,
+        });
+        Ok(format!("xbps-src {target} {pkgname}"))
+    }
+
+    /// Build a report for a built `.xbps` archive (path or package name).
+    pub fn inspect_built(&mut self, name: Option<String>) -> Result<String> {
+        let ws = self
+            .active_workspace()
+            .cloned()
+            .ok_or_else(|| invalid("no active workspace"))?;
+        let output = match name {
+            Some(name) if name.ends_with(".xbps") => {
+                let path = PathBuf::from(&name);
+                return self.show_inspect_file(&ws, &path);
+            }
+            Some(name) => self
+                .outputs
+                .iter()
+                .rev()
+                .find(|item| {
+                    item.name == name
+                        || item.name.starts_with(&format!("{name}-rev"))
+                        || item.location.contains(&name)
+                })
+                .cloned()
+                .ok_or_else(|| invalid(format!("no built .xbps found for `{name}`")))?,
+            None => self
+                .outputs
+                .first()
+                .cloned()
+                .ok_or_else(|| invalid("no built packages found; run a pkg build first"))?,
+        };
+        let report = inspect::xbps_report(&ws, &output);
+        self.inspect = Some(InspectView {
+            title: format!("{} — {}", output.name, output.version),
+            text: report,
+        });
+        self.screen = Screen::BuildCenter;
+        Ok(format!("inspected {}", output.path.display()))
+    }
+
+    fn show_inspect_file(&mut self, ws: &Workspace, path: &std::path::Path) -> Result<String> {
+        let report = inspect::xbps_file_report(ws, path)?;
+        self.inspect = Some(InspectView {
+            title: format!("{}", path.display()),
+            text: report,
+        });
+        self.screen = Screen::BuildCenter;
+        Ok(format!("inspected {}", path.display()))
+    }
+
+    /// Test-install a built package locally (solver dry-run + sandbox root).
+    pub fn test_local_install(&mut self, name: Option<String>) -> Result<String> {
+        let ws = self
+            .active_workspace()
+            .cloned()
+            .ok_or_else(|| invalid("no active workspace"))?;
+        let output = match name {
+            Some(name) => self
+                .outputs
+                .iter()
+                .rev()
+                .find(|item| {
+                    item.name == name
+                        || item.name.starts_with(&format!("{name}-rev"))
+                        || item.location.contains(&name)
+                })
+                .cloned()
+                .ok_or_else(|| invalid(format!("no built .xbps found for `{name}`")))?,
+            None => self
+                .outputs
+                .first()
+                .cloned()
+                .ok_or_else(|| invalid("no built packages found; run a pkg build first"))?,
+        };
+        let sandbox = self
+            .settings
+            .log_dir()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join("install-sandbox");
+        let result = inspect::local_install_test(&ws, &output, &sandbox);
+        let title = format!("local install test — {}", output.name);
+        self.inspect = Some(InspectView {
+            title,
+            text: result.report,
+        });
+        self.screen = Screen::BuildCenter;
+        Ok(format!("local install test for {}", output.name))
+    }
+
     pub fn handle_event(&mut self, event: UiEvent) {
         match event {
             UiEvent::Metrics(metrics) => {
@@ -915,6 +1605,165 @@ impl App {
                     format!("update check for {name}: {}", status.label()),
                 );
             }
+            UiEvent::WizardDiscovered {
+                request,
+                package,
+                candidates,
+                notes,
+            } => {
+                if !self.wizard.open
+                    || self.wizard.discovery_id != request
+                    || self.wizard.package != package
+                {
+                    return;
+                }
+                self.wizard.discovery_running = false;
+                self.wizard.notes = notes.clone();
+                let current = self.wizard.old_version.trim().to_string();
+                let first = candidates
+                    .iter()
+                    .position(|item| item.version != current)
+                    .unwrap_or(0);
+                self.wizard.candidates = candidates;
+                self.wizard.selected_candidate = first;
+                if let Some(candidate) = self.wizard.candidates.get(first) {
+                    self.wizard.set_version(&candidate.version.clone());
+                }
+                let summary = if self.wizard.candidates.is_empty() {
+                    format!(
+                        "no newer version reported; type one manually ({})",
+                        notes.len()
+                    )
+                } else {
+                    format!(
+                        "{} candidate version(s) for {package}",
+                        self.wizard.candidates.len()
+                    )
+                };
+                self.notify(NoticeLevel::Info, summary);
+            }
+            UiEvent::WizardPrepared {
+                request,
+                package,
+                version,
+                result,
+            } => {
+                if !self.wizard.open
+                    || self.wizard.prepare_id != request
+                    || self.wizard.package != package
+                    || self.wizard.version_input.trim() != version
+                {
+                    return;
+                }
+                self.wizard.prepare_running = false;
+                match result {
+                    Ok(plan) => {
+                        let ready = plan.ready;
+                        let errors = plan.errors.len();
+                        self.wizard.error = None;
+                        self.wizard.plan = Some(plan);
+                        self.wizard.focus = WizardFocus::Preview;
+                        self.notify(
+                            if ready {
+                                NoticeLevel::Success
+                            } else {
+                                NoticeLevel::Warning
+                            },
+                            if ready {
+                                format!("update preview ready for {package} {version}")
+                            } else {
+                                format!("update preview for {package} has {errors} error(s)")
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        self.wizard.plan = None;
+                        self.wizard.error = Some(error.clone());
+                        self.notify(NoticeLevel::Error, format!("prepare failed: {error}"));
+                    }
+                }
+            }
+            UiEvent::WizardStages {
+                request,
+                package,
+                version,
+                log_path,
+                outcome,
+            } => {
+                if !self.wizard.open
+                    || self.wizard.stage_id != request
+                    || self.wizard.package != package
+                {
+                    return;
+                }
+                self.wizard.staging = false;
+                let stage_findings = outcome.findings.clone();
+                if outcome.ok {
+                    self.reload_selected_template();
+                    self.findings = stage_findings.clone();
+                    self.diagnostic_index = 0;
+                    let warnings = stage_findings.len();
+                    let mut flags = self.settings.build_flags.clone();
+                    if flags.check == CheckMode::Off {
+                        flags.check = CheckMode::Target;
+                    }
+                    match self.start_build_with_flags(&package, BuildOp::Package, &flags) {
+                        Ok(()) => {
+                            self.wizard.open = false;
+                            let note = if warnings > 0 {
+                                format!(
+                                    "; {warnings} xlint/validation finding(s) recorded on Diagnostics"
+                                )
+                            } else {
+                                String::new()
+                            };
+                            self.message = Some((
+                                NoticeLevel::Success,
+                                format!(
+                                    "checked and staged {package} {version}; building with -Q pkg{note}"
+                                ),
+                            ));
+                        }
+                        Err(error) => {
+                            self.wizard.error = Some(format!("build not started: {error}"));
+                            self.notify(
+                                NoticeLevel::Error,
+                                format!("stages succeeded but build could not start: {error}"),
+                            );
+                        }
+                    }
+                } else {
+                    let stage = outcome
+                        .failed_stage
+                        .clone()
+                        .unwrap_or_else(|| "fetch".into());
+                    let mut findings = stage_findings;
+                    if let Ok(analyzed) = diagnostics::analyze(&log_path) {
+                        findings.extend(analyzed);
+                    }
+                    if !findings
+                        .iter()
+                        .any(|finding| finding.severity == Severity::Error)
+                    {
+                        findings.push(Finding::error(
+                            format!("xbps-src {stage} failed"),
+                            outcome.detail.clone(),
+                        ));
+                    }
+                    self.findings = findings;
+                    self.diagnostic_index = 0;
+                    self.wizard.error = Some(format!("{stage} failed: {}", outcome.detail));
+                    self.wizard.open = false;
+                    self.screen = Screen::Diagnostics;
+                    self.notify(
+                        NoticeLevel::Error,
+                        format!(
+                            "xbps-src {stage} failed for {package}; diagnostics opened (log: {})",
+                            log_path.display()
+                        ),
+                    );
+                }
+            }
         }
     }
 
@@ -923,6 +1772,18 @@ impl App {
     }
 
     pub fn start_build(&mut self, package_name: &str, op: BuildOp) -> Result<()> {
+        let flags = self.settings.build_flags.clone();
+        self.start_build_with_flags(package_name, op, &flags)
+    }
+
+    /// Start an xbps-src phase with explicit flags (`-Q`, `-K`, `-f`, `-g`,
+    /// `-o`, `-m`, `-a`, `-t`, `-r`).
+    pub fn start_build_with_flags(
+        &mut self,
+        package_name: &str,
+        op: BuildOp,
+        flags: &BuildFlags,
+    ) -> Result<()> {
         if self.active_build_id.is_some() {
             return Err(invalid(
                 "a build is already running; cancel it before starting another",
@@ -935,25 +1796,30 @@ impl App {
         let log_dir = self.settings.log_dir()?;
         let id =
             db::record_build_start(self.database.conn(), Some(ws.id), package_name, op.as_str())?;
-        let path =
-            match self
-                .builds_manager
-                .start(id, &ws, package_name, op, self.settings.jobs, &log_dir)
-            {
-                Ok(path) => path,
-                Err(error) => {
-                    let _ = db::delete_build(self.database.conn(), id);
-                    self.builds = db::builds(self.database.conn(), 100).unwrap_or_default();
-                    return Err(error);
-                }
-            };
+        let path = match self.builds_manager.start(
+            id,
+            &ws,
+            package_name,
+            op,
+            self.settings.jobs,
+            flags,
+            &log_dir,
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = db::delete_build(self.database.conn(), id);
+                self.builds = db::builds(self.database.conn(), 100).unwrap_or_default();
+                return Err(error);
+            }
+        };
         self.active_build_id = Some(id);
         self.build_started = Some(std::time::Instant::now());
         self.build_logs = vec![format!(
-            "Started {} {} with -j{} — log: {}",
+            "Started {} {} with -j{} {} — log: {}",
             op.as_str(),
             package_name,
             self.settings.jobs,
+            flags.describe(),
             path.display()
         )];
         self.build_log_revision += 1;
@@ -961,7 +1827,12 @@ impl App {
         self.screen = Screen::BuildCenter;
         self.notify(
             NoticeLevel::Info,
-            format!("{} {} started", op.as_str(), package_name),
+            format!(
+                "{} {} started ({})",
+                op.as_str(),
+                package_name,
+                flags.describe()
+            ),
         );
         Ok(())
     }
@@ -1074,6 +1945,9 @@ impl App {
                 | "git"
                 | "release"
                 | "update"
+                | "lint"
+                | "flags"
+                | "xbps"
         ) {
             self.ensure_workspace_data();
         }
@@ -1195,6 +2069,9 @@ impl App {
             "git" => self.command_git(&tokens),
             "release" => self.command_release(&tokens),
             "update" => self.command_update(&tokens),
+            "lint" => self.command_lint(&tokens),
+            "flags" => self.command_flags(&tokens),
+            "xbps" => self.command_xbps(&tokens),
             "view" => {
                 let screen = tokens
                     .get(1)
@@ -1351,6 +2228,7 @@ impl App {
                     self.settings.editor
                 ))
             }
+            Some("studio") | Some("open") => self.open_template_editor(),
             Some("validate") | None => {
                 let (ws, _, info) = self.selected_template()?;
                 self.findings = template::validate(&info, &ws);
@@ -1372,6 +2250,10 @@ impl App {
             Some("list") => {
                 self.screen = Screen::Patches;
                 Ok(format!("{} patches", self.patches.len()))
+            }
+            Some("studio") | Some("edit") => {
+                let name = tokens.get(2).cloned();
+                self.open_patch_editor(name)
             }
             Some("new") => {
                 let (ws, pkg, _) = self.selected_template()?;
@@ -1744,8 +2626,159 @@ impl App {
                 self.screen = Screen::Packages;
                 self.open_github()
             }
+            Some("wizard") => {
+                let name = tokens.get(2).cloned();
+                self.open_update_wizard(name)
+            }
             Some(other) => Err(invalid(format!(
-                "unknown update command: {other}; usage: update check [name]|open"
+                "unknown update command: {other}; usage: update check [name]|open|wizard [pkg]"
+            ))),
+        }
+    }
+
+    fn command_lint(&mut self, tokens: &[String]) -> Result<String> {
+        let mut staged = false;
+        let mut package: Option<String> = None;
+        for token in &tokens[1..] {
+            if token == "staged" || token == "--staged" {
+                staged = true;
+            } else if token.starts_with('-') {
+                return Err(invalid("usage: lint [staged] [package]"));
+            } else if package.is_none() {
+                package = Some(token.clone());
+            } else {
+                return Err(invalid("usage: lint [staged] [package]"));
+            }
+        }
+        // `:lint staged <pkg>` uses the git-index version; `:lint <pkg>` checks
+        // the working-tree template.
+        if staged && package.is_none() {
+            if let Some(pkg) = self.selected_package() {
+                package = Some(pkg.name);
+            }
+        }
+        self.lint_template(staged, package)
+    }
+
+    fn command_flags(&mut self, tokens: &[String]) -> Result<String> {
+        if tokens.len() == 1 {
+            let flags = &self.settings.build_flags;
+            return Ok(format!(
+                "flags: {} (check={}, force={}, debug={}, options={}, masterdir={}, cross={}, temp={}, repo={})",
+                flags.describe(),
+                flags.check.label(),
+                flags.force,
+                flags.debug_pkgs,
+                if flags.options.is_empty() { "-" } else { &flags.options },
+                if flags.masterdir.is_empty() { "-" } else { &flags.masterdir },
+                if flags.cross.is_empty() { "-" } else { &flags.cross },
+                flags.temp_masterdir,
+                if flags.alt_repo.is_empty() { "-" } else { &flags.alt_repo },
+            ));
+        }
+        let mut flags = self.settings.build_flags.clone();
+        let mut index = 1;
+        if tokens[index] == "clear" || tokens[index] == "reset" {
+            flags.clear();
+            index += 1;
+        }
+        while index < tokens.len() {
+            let token = tokens[index].as_str();
+            let value = |index: &mut usize, name: &str| -> Result<String> {
+                *index += 1;
+                tokens
+                    .get(*index)
+                    .cloned()
+                    .ok_or_else(|| invalid(format!("{name} requires a value")))
+            };
+            match token {
+                "-Q" => flags.check = CheckMode::Target,
+                "-K" => flags.check = CheckMode::Full,
+                "-f" => flags.force = true,
+                "-g" => flags.debug_pkgs = true,
+                "-t" => flags.temp_masterdir = true,
+                "-o" | "--option" | "-m" | "--masterdir" | "-a" | "--arch" | "-r" | "--repo" => {
+                    let label = token;
+                    let val = value(&mut index, label)?;
+                    match token {
+                        "-o" | "--option" => flags.options = val,
+                        "-m" | "--masterdir" => flags.masterdir = val,
+                        "-a" | "--arch" => flags.cross = val,
+                        _ => flags.alt_repo = val,
+                    }
+                }
+                other => {
+                    if let Some(rest) = other.strip_prefix("-o") {
+                        flags.options = rest.to_string();
+                    } else if let Some(rest) = other.strip_prefix("-m") {
+                        flags.masterdir = rest.to_string();
+                    } else if let Some(rest) = other.strip_prefix("-a") {
+                        flags.cross = rest.to_string();
+                    } else if let Some(rest) = other.strip_prefix("-r") {
+                        flags.alt_repo = rest.to_string();
+                    } else if let Some(mode) = other.strip_prefix("check=") {
+                        flags.check = CheckMode::parse(mode)
+                            .ok_or_else(|| invalid("check must be off, -Q or -K"))?;
+                    } else {
+                        return Err(invalid(format!(
+                            "unknown flag `{other}`; usage: flags [clear|-Q|-K|-f|-g|-o ...|-m ...|-a ...|-t|-r ...]"
+                        )));
+                    }
+                }
+            }
+            index += 1;
+        }
+        self.settings.build_flags = flags;
+        self.settings.save(self.database.conn())?;
+        Ok(format!(
+            "build flags: {}",
+            self.settings.build_flags.describe()
+        ))
+    }
+
+    fn command_xbps(&mut self, tokens: &[String]) -> Result<String> {
+        const TARGETS: &[&str] = &[
+            "show",
+            "show-files",
+            "show-options",
+            "show-makedepends",
+            "show-shlib-provides",
+            "show-shlib-requires",
+            "show-deps",
+            "show-avail",
+            "consistency-check",
+        ];
+        match tokens.get(1).map(String::as_str) {
+            Some("show") if tokens.get(2).map(String::as_str) == Some("files") => self
+                .run_xbps_query("show-files", tokens.get(3).cloned()),
+            Some("show") if tokens.get(2).map(String::as_str) == Some("options") => self
+                .run_xbps_query("show-options", tokens.get(3).cloned()),
+            Some("inspect") => self.inspect_built(tokens.get(2).cloned()),
+            Some("install-test") | Some("test-install") => {
+                self.test_local_install(tokens.get(2).cloned())
+            }
+            Some(target) if TARGETS.contains(&target) => {
+                self.run_xbps_query(target, tokens.get(2).cloned())
+            }
+            None => {
+                if let Some(output) = self.outputs.first().cloned() {
+                    let ws = self
+                        .active_workspace()
+                        .cloned()
+                        .ok_or_else(|| invalid("no active workspace"))?;
+                    let report = inspect::xbps_report(&ws, &output);
+                    self.inspect = Some(InspectView {
+                        title: format!("{} — {}", output.name, output.version),
+                        text: report,
+                    });
+                    return Ok(format!("inspected {}", output.path.display()));
+                }
+                Err(invalid(
+                    "usage: xbps show|show-files|show-options|show-deps|show-shlib-provides|show-shlib-requires|consistency-check [pkg] | inspect [pkg|file.xbps] | install-test [pkg]",
+                ))
+            }
+            Some(other) => Err(invalid(format!(
+                "unknown xbps target `{other}`; usage: show|show-files|show-options|show-deps|show-shlib-provides|show-shlib-requires|consistency-check|inspect|install-test"
             ))),
         }
     }
@@ -1846,6 +2879,239 @@ fn parse_index(tokens: &[String], default: usize) -> Result<usize> {
             .map_err(|_| invalid("index must be a non-negative number")),
         None => Ok(default),
     }
+}
+
+/// Auto-detect common template mistakes beyond `xlint` and static validation
+/// (revision zero, missing or empty checksum, `nocheck`/`make_check=no`
+/// without an explanation, distfiles not using `${version}`, short_desc
+/// punctuation, missing `vlicense` for license-bearing packages, ...).
+fn template_auto_findings(ws: &Workspace, package: &str) -> Vec<Finding> {
+    let path = ws.path.join("srcpkgs").join(package).join("template");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let info = package::parse_template_text(&path, &text).ok();
+    let mut findings = Vec::new();
+    let raw_lines: Vec<&str> = text.lines().collect();
+    let line_of = |needle: &str| -> Option<usize> {
+        raw_lines
+            .iter()
+            .position(|line| line.trim_start().starts_with(needle))
+            .map(|index| index + 1)
+    };
+    let Some(info) = info else {
+        findings.push(Finding::error(
+            "template could not be parsed",
+            "Check shell syntax and required assignments",
+        ));
+        return findings;
+    };
+
+    // revision
+    let revision = info.get("revision").unwrap_or("").trim();
+    if revision.is_empty() {
+        findings.push(
+            Finding::warning(
+                "missing revision",
+                "Set revision=1 (the official templates always declare a revision)",
+            )
+            .at_line(line_of("revision").unwrap_or(0)),
+        );
+    } else if revision == "0" {
+        findings.push(
+            Finding::warning(
+                "revision is 0",
+                "Revision numbers start at 1; only increment it for packaging-only changes",
+            )
+            .at_line(line_of("revision=").unwrap_or(0)),
+        );
+    }
+
+    // checksum
+    let distfiles = info.list("distfiles");
+    let checksums = info.list("checksum");
+    if !distfiles.is_empty() {
+        if info.get("checksum").is_none() || checksums.is_empty() {
+            findings.push(
+                Finding::warning(
+                    "missing checksum",
+                    "Distfiles are declared but checksum= is empty; run the update wizard or xbps-src generate",
+                )
+                .at_line(line_of("checksum").unwrap_or(0)),
+            );
+        } else {
+            if checksums.len() != distfiles.len() {
+                findings.push(
+                    Finding::warning(
+                        "checksum count mismatch",
+                        format!(
+                            "{} distfile(s) but {} checksum(s)",
+                            distfiles.len(),
+                            checksums.len()
+                        ),
+                    )
+                    .at_line(line_of("checksum").unwrap_or(0)),
+                );
+            }
+            for (index, checksum) in checksums.iter().enumerate() {
+                let hex = checksum.trim_start_matches('@');
+                if hex.len() != 64 || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                    findings.push(
+                        Finding::warning(
+                            "malformed checksum",
+                            format!(
+                                "checksum {} is not a 64-character SHA-256 value: {checksum}",
+                                index + 1
+                            ),
+                        )
+                        .at_line(line_of("checksum").unwrap_or(0)),
+                    );
+                }
+            }
+        }
+        // Distfiles that hard-code a version instead of using ${version}.
+        let version = info.version().unwrap_or("");
+        if !version.is_empty() {
+            let hard_coded = distfiles
+                .iter()
+                .filter(|url| url.contains(version) && !url.contains("${version}"))
+                .count();
+            if hard_coded > 0 {
+                findings.push(
+                    Finding::warning(
+                        "distfiles hard-code the version",
+                        "Prefer ${version} in distfiles URLs so future updates only touch version=",
+                    )
+                    .at_line(line_of("distfiles").unwrap_or(0)),
+                );
+            }
+        }
+    }
+
+    // nocheck / make_check=no without an explanatory comment
+    for (index, line) in raw_lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let disabled = trimmed == "nocheck=yes"
+            || trimmed == "nocheck=1"
+            || trimmed == "make_check=no"
+            || trimmed == "make_check=extended";
+        if !disabled {
+            continue;
+        }
+        let has_comment = trimmed.contains('#')
+            || index
+                .checked_sub(1)
+                .and_then(|prev| raw_lines.get(prev))
+                .is_some_and(|prev| prev.trim_start().starts_with('#'));
+        if !has_comment {
+            findings.push(
+                Finding::warning(
+                    "tests disabled without a reason",
+                    "Add a comment explaining why nocheck/make_check=no is needed",
+                )
+                .at_line(index + 1),
+            );
+        }
+    }
+
+    // short_desc
+    if let Some(desc) = info.get("short_desc") {
+        let trimmed = desc.trim();
+        if trimmed.len() > 72 {
+            findings.push(
+                Finding::warning(
+                    "short_desc is too long",
+                    format!(
+                        "short_desc is {} characters; keep it under 72",
+                        trimmed.len()
+                    ),
+                )
+                .at_line(line_of("short_desc").unwrap_or(0)),
+            );
+        }
+        if trimmed.ends_with('.') {
+            findings.push(
+                Finding::warning(
+                    "short_desc ends with a period",
+                    "Void's short_desc convention has no trailing period",
+                )
+                .at_line(line_of("short_desc").unwrap_or(0)),
+            );
+        }
+        if trimmed
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_lowercase())
+        {
+            findings.push(
+                Finding::warning(
+                    "short_desc starts lowercase",
+                    "Start short_desc with a capital letter",
+                )
+                .at_line(line_of("short_desc").unwrap_or(0)),
+            );
+        }
+    }
+
+    // license without vlicense in post_install (only informational when a
+    // LICENSE/COPYING file exists in the patched source).
+    if info
+        .get("license")
+        .is_some_and(|value| !value.trim().is_empty())
+        && !text.contains("vlicense")
+    {
+        let has_license_file = fs::read_dir(ws.path.join("builddir").join(package))
+            .ok()
+            .map(|entries| {
+                entries.filter_map(|entry| entry.ok()).any(|entry| {
+                    let name = entry.file_name().to_string_lossy().to_uppercase();
+                    name.starts_with("LICENSE") || name.starts_with("COPYING")
+                })
+            })
+            .unwrap_or(false);
+        if has_license_file {
+            findings.push(
+                Finding::warning(
+                    "license file not installed",
+                    "The build directory contains a LICENSE/COPYING file but the template has no vlicense call",
+                )
+                .at_line(line_of("license=").unwrap_or(0)),
+            );
+        }
+    }
+
+    // subpackages must define a matching short_desc.
+    for line in &raw_lines {
+        let trimmed = line.trim();
+        let Some(name) = trimmed.strip_suffix("_package() {") else {
+            continue;
+        };
+        let name = name.trim();
+        let marker = "pkgdesc=";
+        let block_start = raw_lines
+            .iter()
+            .position(|candidate| candidate.trim() == trimmed)
+            .unwrap_or(0);
+        let block_end = raw_lines[block_start..]
+            .iter()
+            .position(|candidate| candidate.trim() == "}")
+            .map(|offset| block_start + offset)
+            .unwrap_or(raw_lines.len());
+        let has_desc = raw_lines[block_start..block_end]
+            .iter()
+            .any(|candidate| candidate.trim_start().starts_with(marker));
+        if !has_desc {
+            findings.push(
+                Finding::warning(
+                    "subpackage has no pkgdesc",
+                    format!("{name} subpackage function does not set pkgdesc="),
+                )
+                .at_line(block_start + 1),
+            );
+        }
+    }
+
+    findings
 }
 
 fn tokenize(input: &str) -> Vec<String> {
@@ -2038,5 +3304,478 @@ mod tests {
         assert_eq!(app.screen, Screen::BuildCenter);
         assert_eq!(app.build_log_epoch, epoch + 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    const GOOD_TEMPLATE: &str = "# Template file for 'foo'
+pkgname=foo
+version=1.0
+revision=1
+build_style=gnu-configure
+short_desc=\"Foo test package\"
+maintainer=\"Test <test@example.com>\"
+license=\"MIT\"
+homepage=\"https://example.com\"
+distfiles=\"https://example.com/foo-${version}.tar.gz\"
+checksum=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"
+";
+
+    fn test_workspace(tag: &str, template: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("vf-app-{tag}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("srcpkgs/foo")).unwrap();
+        fs::write(root.join("srcpkgs/foo/template"), template).unwrap();
+        root
+    }
+
+    #[test]
+    fn flags_command_persists_values_and_validates() {
+        let mut app = App::test_new();
+        assert!(app
+            .execute_command("flags")
+            .unwrap()
+            .starts_with("flags: none"));
+        let output = app
+            .execute_command("flags -K -f -g -t -o var=1 -m glibc -a x86_64 -r ./repo")
+            .unwrap();
+        assert_eq!(
+            output,
+            "build flags: -K -f -g -o var=1 -m glibc -a x86_64 -t -r ./repo"
+        );
+        assert_eq!(
+            app.settings.build_flags.args(),
+            vec![
+                "-K", "-f", "-g", "-o", "var=1", "-m", "glibc", "-a", "x86_64", "-t", "-r",
+                "./repo",
+            ]
+        );
+        assert_eq!(app.settings.build_flags.check, CheckMode::Full);
+        assert!(app.settings.build_flags.force);
+        assert!(app.settings.build_flags.debug_pkgs);
+        assert!(app.settings.build_flags.temp_masterdir);
+        let reloaded = Settings::load(app.database.conn()).unwrap();
+        assert_eq!(reloaded.build_flags, app.settings.build_flags);
+
+        app.execute_command("flags -Q -ovar=2 -mglibc -ax86_64 -r/repo")
+            .unwrap();
+        assert_eq!(app.settings.build_flags.check, CheckMode::Target);
+        assert_eq!(app.settings.build_flags.options, "var=2");
+        assert_eq!(app.settings.build_flags.masterdir, "glibc");
+        assert_eq!(app.settings.build_flags.cross, "x86_64");
+        assert_eq!(app.settings.build_flags.alt_repo, "/repo");
+
+        assert!(app.execute_command("flags -Z").is_err());
+        assert!(app.execute_command("flags -o").is_err());
+        assert!(app.execute_command("flags check=weird").is_err());
+
+        app.execute_command("flags clear").unwrap();
+        assert_eq!(app.settings.build_flags.describe(), "none");
+        let reloaded = Settings::load(app.database.conn()).unwrap();
+        assert_eq!(reloaded.build_flags.describe(), "none");
+    }
+
+    #[test]
+    fn lint_command_reports_line_numbered_xlint_and_auto_findings() {
+        if Command::new("sh")
+            .args(["-c", "command -v xlint"])
+            .output()
+            .map(|output| !output.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let bad = "pkgname=foo\nversion=1.0\nrevision=1\nshort_desc=\"Foo package\"\nmaintainer=\"Test <test@example.com>\"\nlicense=\"MIT\"\nhomepage=\"https://example.com\"\ndistfiles=foo-1.0.tar.gz\nchecksum=not-a-valid-checksum\nbuild_style=configure\ndepends=\"\"\n";
+        let root = test_workspace("lint", bad);
+        let mut app = App::test_new();
+        app.execute_command(&format!("workspace add {}", root.display()))
+            .unwrap();
+        app.execute_command("pkg open foo").unwrap();
+        let output = app.execute_command("lint").unwrap();
+        assert!(
+            output.starts_with("xlint srcpkgs/foo/template:"),
+            "{output}"
+        );
+        assert!(output.contains("finding(s)"), "{output}");
+        assert_eq!(app.screen, Screen::Diagnostics);
+        let findings = &app.findings;
+        assert!(!findings.is_empty());
+        assert!(findings.iter().any(|item| item.line == Some(1)));
+        assert!(findings
+            .iter()
+            .any(|item| item.title.to_ascii_lowercase().contains("header")));
+        assert!(findings
+            .iter()
+            .any(|item| item.title.to_ascii_lowercase().contains("vlicense")));
+        assert!(findings
+            .iter()
+            .any(|item| { item.title == "malformed checksum" && item.line == Some(9) }));
+        assert!(findings.iter().any(|item| {
+            item.title == "distfiles hard-code the version" && item.line == Some(8)
+        }));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn template_studio_edits_form_saves_with_backup_and_guards_unsaved_close() {
+        let root = test_workspace("studio", GOOD_TEMPLATE);
+        let mut app = App::test_new();
+        app.execute_command(&format!("workspace add {}", root.display()))
+            .unwrap();
+        app.execute_command("pkg open foo").unwrap();
+        app.execute_command("template studio").unwrap();
+        assert_eq!(app.screen, Screen::Template);
+        let ws = app.active_workspace().cloned();
+
+        let session = app.editor.as_mut().unwrap();
+        assert_eq!(session.kind, editor::EditorKind::Template);
+        assert!(!session.fields.is_empty());
+        let version_index = session
+            .fields
+            .iter()
+            .position(|field| field.key == "version")
+            .unwrap();
+        session.field_index = version_index;
+        session.set_field_value("2.0", ws.as_ref());
+        assert!(session.dirty);
+        assert!(session.buffer.text().contains("version=2.0"));
+        let on_disk = fs::read_to_string(root.join("srcpkgs/foo/template")).unwrap();
+        assert!(on_disk.contains("version=1.0"));
+        assert_eq!(
+            session
+                .validation
+                .iter()
+                .filter(|f| f.severity == Severity::Error)
+                .count(),
+            0
+        );
+
+        let message = app.editor_save().unwrap();
+        assert!(message.contains("backup"), "{message}");
+        let saved = fs::read_to_string(root.join("srcpkgs/foo/template")).unwrap();
+        assert!(saved.contains("version=2.0"));
+        assert!(saved.contains("# Template file for 'foo'"));
+        assert!(!saved.contains("post_install"));
+        let backups = fs::read_dir(root.join("hostdir/voidforge/backups"))
+            .unwrap()
+            .count();
+        assert_eq!(backups, 1);
+        assert_eq!(
+            app.template.as_ref().and_then(|info| info.version()),
+            Some("2.0")
+        );
+        assert!(!app.editor.as_ref().unwrap().dirty);
+
+        let ws = app.active_workspace().cloned();
+        app.editor.as_mut().unwrap().insert_char('x', ws.as_ref());
+        let first = app.close_editor(false).unwrap();
+        assert!(first.contains("unsaved"), "{first}");
+        assert!(app.editor.is_some());
+        let second = app.close_editor(false).unwrap();
+        assert_eq!(second, "editor closed");
+        assert!(app.editor.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn patch_studio_opens_edits_saves_and_revalidates() {
+        let root = test_workspace("patch-studio", GOOD_TEMPLATE);
+        let patches_dir = root.join("srcpkgs/foo/patches");
+        fs::create_dir_all(&patches_dir).unwrap();
+        let patch_path = patches_dir.join("fix.patch");
+        fs::write(
+            &patch_path,
+            "--- a/foo\n+++ b/foo\n@@ -1 +1 @@\n-old\n+new\n",
+        )
+        .unwrap();
+        let mut app = App::test_new();
+        app.execute_command(&format!("workspace add {}", root.display()))
+            .unwrap();
+        app.execute_command("pkg open foo").unwrap();
+        let output = app.execute_command("patch studio fix.patch").unwrap();
+        assert!(output.contains("editing"), "{output}");
+        {
+            let session = app.editor.as_ref().unwrap();
+            assert_eq!(session.kind, editor::EditorKind::Patch);
+            assert!(session.validation.is_empty());
+            assert!(!session.snippets().is_empty());
+        }
+        let ws = app.active_workspace().cloned();
+        let session = app.editor.as_mut().unwrap();
+        session.insert_pasted("# fix note\n", ws.as_ref());
+        app.editor_save().unwrap();
+        let saved = fs::read_to_string(&patch_path).unwrap();
+        assert!(saved.starts_with("# fix note\n--- a/foo"), "{saved}");
+        assert!(app.editor.as_ref().unwrap().validation.is_empty());
+        app.close_editor(true).unwrap();
+        app.execute_command("patch studio").unwrap();
+        assert!(app.editor.as_ref().unwrap().path.ends_with("fix.patch"));
+        app.close_editor(true).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wizard_and_inspect_overlays_handle_keys() {
+        use crate::tui::input::handle_key;
+        use crate::tui::state::UiState;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut app = App::test_new();
+        app.wizard
+            .reset("foo", PathBuf::from("/tmp/foo/template"), "1.0", "2");
+        app.wizard.candidates = vec![
+            wizard::VersionCandidate {
+                version: "1.1".into(),
+                source: wizard::VersionSource::XbpsSrc,
+                detail: Some("update-check".into()),
+            },
+            wizard::VersionCandidate {
+                version: "1.2".into(),
+                source: wizard::VersionSource::GitHub,
+                detail: None,
+            },
+        ];
+        let mut ui = UiState::new(Screen::Packages);
+        for _ in 0..3 {
+            let _ = handle_key(&mut app, &mut ui, key(KeyCode::Backspace));
+        }
+        assert_eq!(app.wizard.version_input, "");
+        for ch in "2.0".chars() {
+            let _ = handle_key(&mut app, &mut ui, key(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.wizard.version_input, "2.0");
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Home));
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Right));
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Char('x')));
+        assert_eq!(app.wizard.version_input, "2x.0");
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Backspace));
+        assert_eq!(app.wizard.version_input, "2.0");
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::End));
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Char('1')));
+        assert_eq!(app.wizard.version_input, "2.01");
+
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Tab));
+        assert_eq!(app.wizard.focus, WizardFocus::Candidates);
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Down));
+        assert_eq!(app.wizard.selected_candidate, 1);
+        assert_eq!(app.wizard.version_input, "1.2");
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Down));
+        assert_eq!(app.wizard.selected_candidate, 0);
+        assert_eq!(app.wizard.version_input, "1.1");
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Up));
+        assert_eq!(app.wizard.selected_candidate, 1);
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Tab));
+        assert_eq!(app.wizard.focus, WizardFocus::Preview);
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Tab));
+        assert_eq!(app.wizard.focus, WizardFocus::Version);
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Esc));
+        assert!(!app.wizard.open);
+
+        app.inspect = Some(InspectView {
+            title: "xbps-src show foo".into(),
+            text: "line\n".repeat(100),
+        });
+        ui.inspect.viewport = 10;
+        ui.inspect.total = 100;
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Down));
+        assert_eq!(ui.inspect.offset, 1);
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::PageDown));
+        assert_eq!(ui.inspect.offset, 11);
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::End));
+        assert_eq!(ui.inspect.offset, 90);
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Home));
+        assert_eq!(ui.inspect.offset, 0);
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Esc));
+        assert!(app.inspect.is_none());
+    }
+
+    #[test]
+    fn editor_overlay_keys_edit_undo_redo_insert_snippets_save_and_discard() {
+        use crate::tui::input::handle_key;
+        use crate::tui::state::UiState;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        let root = test_workspace("editor-keys", GOOD_TEMPLATE);
+        let mut app = App::test_new();
+        app.execute_command(&format!("workspace add {}", root.display()))
+            .unwrap();
+        app.execute_command("pkg open foo").unwrap();
+        let mut ui = UiState::new(Screen::Template);
+
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Char('E')));
+        assert!(app.editor.is_some());
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Char('#')));
+        {
+            let session = app.editor.as_ref().unwrap();
+            assert!(session.dirty);
+            assert!(session.buffer.lines[0].starts_with('#'));
+        }
+        let _ = handle_key(&mut app, &mut ui, ctrl('z'));
+        {
+            let session = app.editor.as_ref().unwrap();
+            assert!(!session.dirty);
+            assert_eq!(session.buffer.lines[0], "# Template file for 'foo'");
+        }
+        let _ = handle_key(&mut app, &mut ui, ctrl('y'));
+        assert!(app.editor.as_ref().unwrap().dirty);
+        let _ = handle_key(&mut app, &mut ui, ctrl('z'));
+        assert!(!app.editor.as_ref().unwrap().dirty);
+
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::F(2)));
+        assert_eq!(app.editor.as_ref().unwrap().mode, editor::EditorMode::Form);
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Down));
+        let session = app.editor.as_ref().unwrap();
+        assert_eq!(session.fields[session.field_index].key, "version");
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Char('9')));
+        assert!(app
+            .editor
+            .as_ref()
+            .unwrap()
+            .buffer
+            .text()
+            .contains("version=1.09"));
+
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Esc));
+        assert_eq!(app.editor.as_ref().unwrap().mode, editor::EditorMode::Raw);
+        for _ in 0..30 {
+            let _ = handle_key(&mut app, &mut ui, key(KeyCode::Down));
+        }
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::End));
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Enter));
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::F(2)));
+        assert_eq!(app.editor.as_ref().unwrap().mode, editor::EditorMode::Form);
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::F(2)));
+        assert_eq!(
+            app.editor.as_ref().unwrap().mode,
+            editor::EditorMode::Snippets
+        );
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Enter));
+        {
+            let session = app.editor.as_ref().unwrap();
+            assert_eq!(session.mode, editor::EditorMode::Raw);
+            assert!(session.buffer.text().contains("foo-tools_package()"));
+            assert!(session.dirty);
+        }
+
+        let _ = handle_key(&mut app, &mut ui, ctrl('s'));
+        assert!(!app.editor.as_ref().unwrap().dirty);
+        let saved = fs::read_to_string(root.join("srcpkgs/foo/template")).unwrap();
+        assert!(saved.contains("version=1.09"));
+        assert!(saved.contains("foo-tools_package()"));
+        assert!(saved.contains("# Template file for 'foo'"));
+
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Char('x')));
+        assert!(app.editor.as_ref().unwrap().dirty);
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Esc));
+        assert!(app.editor.is_some());
+        assert!(app
+            .editor
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("unsaved"));
+        let _ = handle_key(&mut app, &mut ui, key(KeyCode::Esc));
+        assert!(app.editor.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn xbps_query_passes_flags_and_shows_output_in_overlay() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = test_workspace("query", GOOD_TEMPLATE);
+        let script = root.join("xbps-src");
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > xbps-args.txt\nprintf 'stub query output for %s\\n' \"$*\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut app = App::test_new();
+        app.execute_command(&format!("workspace add {}", root.display()))
+            .unwrap();
+        app.execute_command("flags -f -o var=1").unwrap();
+
+        let output = app.execute_command("xbps show foo").unwrap();
+        assert_eq!(output, "xbps-src show foo");
+        let view = app.inspect.as_ref().expect("inspect overlay");
+        assert_eq!(view.title, "xbps-src show foo");
+        assert!(view.text.contains("stub query output for"), "{}", view.text);
+        assert!(
+            view.text.contains("$ xbps-src -f -o var=1 show foo"),
+            "{}",
+            view.text
+        );
+        let args = fs::read_to_string(root.join("xbps-args.txt")).unwrap();
+        assert_eq!(args, "-j\n1\n-f\n-o\nvar=1\nshow\nfoo\n");
+
+        app.execute_command("xbps show files foo").unwrap();
+        assert_eq!(
+            app.inspect.as_ref().unwrap().title,
+            "xbps-src show-files foo"
+        );
+        let args = fs::read_to_string(root.join("xbps-args.txt")).unwrap();
+        assert!(args.ends_with("-f\n-o\nvar=1\nshow-files\nfoo\n"), "{args}");
+
+        app.execute_command("xbps consistency-check foo").unwrap();
+        assert_eq!(
+            app.inspect.as_ref().unwrap().title,
+            "xbps-src consistency-check foo"
+        );
+        assert!(app.execute_command("xbps bogus foo").is_err());
+        assert!(app.execute_command("xbps inspect foo").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wizard_stage_failure_opens_diagnostics_with_stage_findings() {
+        let mut app = App::test_new();
+        app.wizard.open = true;
+        app.wizard.package = "foo".into();
+        app.wizard.stage_id = 1;
+        app.wizard.staging = true;
+        let log =
+            std::env::temp_dir().join(format!("vf-app-wizard-fail-{}.log", std::process::id()));
+        let _ = fs::remove_file(&log);
+        app.handle_event(UiEvent::WizardStages {
+            request: 1,
+            package: "foo".into(),
+            version: "2.0".into(),
+            log_path: log.clone(),
+            outcome: wizard::StageOutcome {
+                ok: false,
+                failed_stage: Some("validate".into()),
+                detail: "invalid checksum".into(),
+                findings: vec![Finding::error("invalid checksum", "not a SHA-256").at_line(9)],
+            },
+        });
+        assert_eq!(app.screen, Screen::Diagnostics);
+        assert!(!app.wizard.open);
+        assert!(!app.wizard.staging);
+        assert!(app
+            .findings
+            .iter()
+            .any(|item| item.title == "invalid checksum" && item.line == Some(9)));
+        assert_eq!(
+            app.findings
+                .iter()
+                .filter(|item| item.severity == Severity::Error)
+                .count(),
+            1
+        );
+        assert!(app
+            .wizard
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("validate failed"));
+        let _ = fs::remove_file(&log);
     }
 }

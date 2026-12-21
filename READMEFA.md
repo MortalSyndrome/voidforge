@@ -21,7 +21,7 @@
   </a>
 </p>
 
-**نسخه پایدار 2.0.0 · مجوز MIT · بدون وب‌سرور · بدون داده‌های شبیه‌سازی‌شده**
+**نسخه پایدار 2.1.0 · مجوز MIT · بدون وب‌سرور · بدون داده‌های شبیه‌سازی‌شده**
 
 </div>
 
@@ -80,6 +80,16 @@ VoidForge تمام این مراحل را در یک محیط کاری یکپار
 - **اجرای سریع:** صفحه اولیه هزاران Template را اسکن نمی‌کند. اطلاعات بسته‌ها فقط زمانی بارگذاری می‌شوند که واقعاً وارد صفحه مربوط به بسته‌ها شوید.
 - **عملکرد بدون ایجاد مزاحمت:** تنظیمات، Indexها و تاریخچه در مسیرهای استاندارد XDG ذخیره می‌شوند. مخزن `void-packages` شما همچنان مرجع اصلی اطلاعات باقی می‌ماند.
 - **تشخیص به‌روزرسانی بالادست:** برای هر بسته، پروژه GitHub بالادست از روی `homepage` یا `distfiles` پیدا می‌شود، آخرین نسخه (Release یا Tag) با نسخه Template مقایسه می‌گردد و Checksumها همراه با اعتبار SHA-256 و پیوند GitHub نمایش داده می‌شوند.
+
+## تازه‌های نسخه ۲.۱.۰
+
+نسخهٔ ۲.۱ کارگاه بسته‌سازی را کامل می‌کند: به‌روزرسانی هدایت‌شده، ویرایشگر داخلی Template و Patch، ابزارهای کیفیت و آزمایش، و پرچم‌های ماندگار `xbps-src`.
+
+- **جادوگر به‌روزرسانی** — با `U`، دستور `:update wizard [pkg]` یا پالت فرمان. نسخه‌های کاندید را از GitHub API، خروجی `xbps-src update-check` و ورود دستی پیدا می‌کند، پیش‌نمایش کامل تغییرات (نسخهٔ جدید، `revision=1`، بازنویسی `distfiles` با `${version}` و `URL>filename` و Checksumهای تازه) را نشان می‌دهد و فایل‌های منبع را در پس‌زمینه دانلود و هش می‌کند. هنگام اعمال، پشتیبان در `hostdir/voidforge/backups` ذخیره می‌شود، فقط مقدارهای سطح بالای Template تغییر می‌کنند (کامنت‌ها و توابع دست‌نخورده می‌مانند)، سپس `xlint`، اعتبارسنجی، `xbps-src fetch`/`extract`/`patch` با پرچم‌های فعال اجرا و ساخت `-Q pkg` شروع می‌شود. `c` با پیام استاندارد `pkgname: update to x.y.z` کامیت می‌کند، `u` پشتیبان را برمی‌گرداند و خطای هر مرحله روی صفحهٔ Diagnostics با شواهد واقعی Log باز می‌شود.
+- **ویرایشگر داخلی** — با `E` یا `:template studio [pkg]`. ویرایش Template و Patch بدون خروج از VoidForge: متن خام با اعتبارسنجی زنده، Undo/Redo (`Ctrl+Z`/`Ctrl+Y`)، جست‌وجو (`Ctrl+F`)، حرکت مکان‌نما، ذخیره با پشتیبان (`Ctrl+S`/`F5`)، حالت فرم برای فیلدهای رایج Template (نسخه، `revision`، `short_desc`، نگه‌دارنده، مجوز، `homepage`، `distfiles`، `checksum`، `depends*`، `build_style`، گزینه‌ها و…) و قطعه‌کدهای آماده برای Subpackageها، Hookها، Alternatives، `shlib_provides`، `provides`، `replaces` و گزینه‌ها. `F2` حالت‌ها را عوض می‌کند (Template: خام ← فرم ← قطعه‌کدها؛ Patch: خام ← قطعه‌کدها).
+- **کیفیت و آزمایش** — `l` روی Template یا `:lint [staged] [pkg]`: اجرای `xlint` روی درخت کاری یا نسخهٔ Stageشده در Git Index همراه با نمایش شمارهٔ خط هر یافته در Diagnostics و بررسی‌های خودکار مشکلات رایج Template.
+- **پرچم‌های ماندگار ساخت** — `:flags` (یا پالت): `-Q`، `-K`، `-f`، `-g`، `-o <option>`، `-m <masterdir>`، `-a <arch>`، `-t` و `-r <repo>`. پرچم‌ها به‌صورت JSON در تنظیمات ذخیره می‌شوند و پیش از Target به همهٔ اجراهای واقعی `xbps-src` پاس داده می‌شوند؛ `:flags clear` آن‌ها را پاک می‌کند و عنوان Build Center پرچم‌های فعال را نشان می‌دهد.
+- **پرس‌وجو و بازرسی xbps** — `:xbps show|show-files|show-options|show-deps|show-makedepends|show-shlib-provides|show-shlib-requires|show-avail|consistency-check [pkg]` برای پرس‌وجوی `xbps-query` در Workspace فعال. `:xbps inspect [pkg|file.xbps]` آرشیو zstd `.xbps` را باز می‌کند و Metadata آن را گزارش می‌دهد و `:xbps install-test [pkg]` نصب آزمایشی را در یک Sandbox جداگانه اجرا و سپس پاک‌سازی می‌کند.
 
 ## تازه‌های نسخه ۲.۰.۰
 
@@ -424,6 +434,9 @@ Branchها و Remoteها پیش از ارسال به Git اعتبارسنجی م
 | `q` | خروج از برنامه؛ در صورت بازبودن پنجره تأیید، آن را می‌بندد |
 | `Ctrl+C` | خروج ایمن از هر حالت |
 | `e` | ویرایش Template انتخاب‌شده |
+| `E` | بازکردن ویرایشگر داخلی Template |
+| `U` | بازکردن جادوگر به‌روزرسانی |
+| `l` | اجرای `xlint` روی Template انتخاب‌شده |
 | `v` | اعتبارسنجی Template انتخاب‌شده |
 | `b` | ساخت بسته انتخاب‌شده با مرحله فعلی |
 | `u` | بررسی به‌روزرسانی بالادست برای بسته انتخاب‌شده |
@@ -433,6 +446,12 @@ Branchها و Remoteها پیش از ارسال به Git اعتبارسنجی م
 | `/` | شروع فیلتر بسته‌ها |
 | `?` | نمایش یا مخفی‌کردن راهنما |
 | `t` | تغییر Theme در صفحه Settings |
+
+**کلیدهای جادوگر** (`U`): `Tab`/`Shift+Tab` بین نسخه، کاندیدها و پیش‌نمایش؛ `Enter` آماده‌سازی طرح یا اعمال از پیش‌نمایش؛ `p` آماده‌سازی دوباره؛ `r`/`Ctrl+R` اجرای دوبارهٔ Discovery؛ `c` کامیت به‌روزرسانی اعمال‌شده؛ `u` بازگردانی پشتیبان؛ `Esc` بستن.
+
+**کلیدهای ویرایشگر** (`E`): `F2` چرخش حالت‌ها (Template: خام/فرم/قطعه‌کدها، Patch: خام/قطعه‌کدها)؛ `Ctrl+Z`/`Ctrl+Y` واگرد/ازنو؛ `Ctrl+F` جست‌وجو؛ `Ctrl+S`/`F5` ذخیره با پشتیبان؛ `Esc` بازگشت به حالت خام یا بستن.
+
+**پنجرهٔ بازرسی** (`:xbps inspect`): جهت‌نماها/`j`/`k`، `PgUp`/`PgDn`، `Home`/`End` برای اسکرول؛ `Esc`/`q`/`Enter` برای بستن.
 
 ### دستورات
 
@@ -465,6 +484,8 @@ Branchها و Remoteها پیش از ارسال به Git اعتبارسنجی م
 :pkg open <name>
 :template validate
 :template edit
+:template studio [pkg]
+:lint [staged] [pkg]
 ```
 
 **وابستگی‌ها، Patchها و فایل‌های منبع**
@@ -495,6 +516,11 @@ Branchها و Remoteها پیش از ارسال به Git اعتبارسنجی م
 :release info <name>
 :update check [name]
 :update open
+:update wizard [pkg]
+:flags [clear|-Q|-K|-f|-g|-o <opt>|-m <dir>|-a <arch>|-t|-r <repo>]
+:xbps show|show-files|show-options|show-deps|show-makedepends|show-shlib-provides|show-shlib-requires|show-avail|consistency-check [pkg]
+:xbps inspect [pkg|file.xbps]
+:xbps install-test [pkg]
 ```
 
 مراحل قابل‌استفاده برای Build:

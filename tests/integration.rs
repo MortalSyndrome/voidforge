@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use voidforge_lib::events::UiEvent;
-use voidforge_lib::models::{BuildOp, Severity, Workspace};
+use voidforge_lib::models::{BuildFlags, BuildOp, CheckMode, Severity, Workspace};
 use voidforge_lib::{build, deps, git, package, patches, release, template, workspace};
 
 const CHECKSUM: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -278,7 +278,15 @@ fn build_manager_invokes_xbps_src_and_streams_logs() {
     fs::create_dir_all(&log_dir).unwrap();
 
     let log = manager
-        .start(7, &fixture.ws, "hello", BuildOp::Fetch, 2, &log_dir)
+        .start(
+            7,
+            &fixture.ws,
+            "hello",
+            BuildOp::Fetch,
+            2,
+            &Default::default(),
+            &log_dir,
+        )
         .unwrap();
     let events = collect_finished(&rx, 10);
     let finished = events
@@ -303,6 +311,47 @@ fn build_manager_invokes_xbps_src_and_streams_logs() {
 
 #[cfg(unix)]
 #[test]
+fn build_manager_passes_flags_before_target() {
+    let fixture = Fixture::new("flags");
+    let (tx, rx) = mpsc::channel();
+    let manager = build::BuildManager::new(tx);
+    let log_dir = fixture.root.join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    let flags = BuildFlags {
+        check: CheckMode::Full,
+        force: true,
+        debug_pkgs: true,
+        options: "var=1".into(),
+        masterdir: "glibc".into(),
+        cross: "x86_64-musl".into(),
+        temp_masterdir: true,
+        alt_repo: "./repo".into(),
+    };
+    manager
+        .start(
+            11,
+            &fixture.ws,
+            "hello",
+            BuildOp::Package,
+            2,
+            &flags,
+            &log_dir,
+        )
+        .unwrap();
+    let events = collect_finished(&rx, 10);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        UiEvent::BuildFinished { status, code: Some(0), .. } if status == "success"
+    )));
+    let args = fs::read_to_string(fixture.path().join("xbps-args.txt")).unwrap();
+    assert_eq!(
+        args,
+        "-j\n2\n-K\n-f\n-g\n-o\nvar=1\n-m\nglibc\n-a\nx86_64-musl\n-t\n-r\n./repo\npkg\nhello\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn build_manager_cancels_a_running_build() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -323,7 +372,15 @@ fn build_manager_cancels_a_running_build() {
     let log_dir = fixture.root.join("logs");
     fs::create_dir_all(&log_dir).unwrap();
     manager
-        .start(9, &fixture.ws, "hello", BuildOp::Build, 1, &log_dir)
+        .start(
+            9,
+            &fixture.ws,
+            "hello",
+            BuildOp::Build,
+            1,
+            &Default::default(),
+            &log_dir,
+        )
         .unwrap();
     assert_eq!(manager.active(), 1);
 

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::{invalid, Result};
 use crate::events::UiEvent;
-use crate::models::{BuildOp, Workspace};
+use crate::models::{BuildFlags, BuildOp, Workspace};
 use crate::utils::path::in_workspace;
 
 struct RunningBuild {
@@ -33,6 +33,7 @@ impl BuildManager {
         self.tx.clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &self,
         build_id: i64,
@@ -40,6 +41,7 @@ impl BuildManager {
         package: &str,
         op: BuildOp,
         jobs: usize,
+        flags: &BuildFlags,
         log_dir: &Path,
     ) -> Result<PathBuf> {
         if jobs == 0 {
@@ -66,8 +68,11 @@ impl BuildManager {
         command
             .current_dir(&workspace.path)
             .arg("-j")
-            .arg(jobs.to_string())
-            .arg(op.as_str());
+            .arg(jobs.to_string());
+        for argument in flags.args() {
+            command.arg(argument);
+        }
+        command.arg(op.as_str());
         if !matches!(op, BuildOp::Bootstrap | BuildOp::BinaryBootstrap) {
             command.arg(package);
         }

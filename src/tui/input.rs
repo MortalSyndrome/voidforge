@@ -6,7 +6,8 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
-use crate::app::{Action, App, KeyOutcome, Screen};
+use crate::app::{Action, App, KeyOutcome, Screen, WizardFocus};
+use crate::editor::{EditorKind, EditorMode};
 use crate::events::NoticeLevel;
 use crate::models::BuildOp;
 use crate::tui::state::{ButtonId, HitId, PanelId, ScrollState, UiState};
@@ -27,7 +28,20 @@ pub const PALETTE_COMMANDS: &[(&str, &str)] = &[
     ("Open Workspaces", "view workspaces"),
     ("Open Settings", "view settings"),
     ("Validate template", "template validate"),
-    ("Edit template", "template edit"),
+    ("Edit template (external)", "template edit"),
+    ("Edit template (built-in studio)", "template studio"),
+    ("Update wizard (guided)", "update wizard"),
+    ("Lint template with xlint", "lint"),
+    ("Build flags", "flags"),
+    ("xbps-src show package", "xbps show"),
+    ("xbps-src show-files", "xbps show-files"),
+    ("xbps-src show-options", "xbps show-options"),
+    ("xbps-src show-deps", "xbps show-deps"),
+    ("xbps-src show-shlib-provides", "xbps show-shlib-provides"),
+    ("xbps-src show-shlib-requires", "xbps show-shlib-requires"),
+    ("xbps-src consistency-check", "xbps consistency-check"),
+    ("Inspect built .xbps", "xbps inspect"),
+    ("Test-install built package", "xbps install-test"),
     ("Dependency cycles", "deps cycles"),
     ("Create patch from git diff", "patch from-git"),
     ("Verify distfiles", "source verify"),
@@ -61,6 +75,15 @@ pub fn handle_key(app: &mut App, ui: &mut UiState, key: KeyEvent) -> KeyOutcome 
     }
     if app.help {
         return help_key(app, ui, key);
+    }
+    if app.inspect.is_some() {
+        return inspect_key(app, ui, key);
+    }
+    if app.wizard.open {
+        return wizard_key(app, ui, key);
+    }
+    if app.editor.is_some() {
+        return editor_key(app, ui, key);
     }
 
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -102,6 +125,22 @@ pub fn handle_key(app: &mut App, ui: &mut UiState, key: KeyEvent) -> KeyOutcome 
             app.notify(NoticeLevel::Info, "workspace data refreshed");
         }
         KeyCode::Char('e') => return edit_selected(app),
+        KeyCode::Char('E') => {
+            let result = if app.screen == Screen::Patches {
+                app.open_patch_editor(None)
+            } else {
+                app.open_template_editor()
+            };
+            notify_command(app, result);
+        }
+        KeyCode::Char('U') => {
+            if let Err(error) = app.open_update_wizard(None) {
+                app.notify(NoticeLevel::Error, error.to_string());
+            }
+        }
+        KeyCode::Char('l') => {
+            run_command(app, "lint");
+        }
         KeyCode::Char('u') => {
             app.select_screen(Screen::Packages);
             if let Err(error) = app.request_update_check(None) {
@@ -242,6 +281,392 @@ fn help_key(app: &mut App, ui: &mut UiState, key: KeyEvent) -> KeyOutcome {
         KeyCode::End => ui.help.end(total),
         _ => {}
     }
+    KeyOutcome::Continue
+}
+
+fn inspect_key(app: &mut App, ui: &mut UiState, key: KeyEvent) -> KeyOutcome {
+    let total = ui.inspect.total;
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => app.inspect = None,
+        KeyCode::Up | KeyCode::Char('k') => ui.inspect.scroll(-1),
+        KeyCode::Down | KeyCode::Char('j') => ui.inspect.scroll(1),
+        KeyCode::PageUp => ui.inspect.page(-1, total),
+        KeyCode::PageDown => ui.inspect.page(1, total),
+        KeyCode::Home => ui.inspect.home(),
+        KeyCode::End => ui.inspect.end(total),
+        _ => {}
+    }
+    KeyOutcome::Continue
+}
+
+fn wizard_select_candidate(app: &mut App, delta: isize) {
+    let len = app.wizard.candidates.len();
+    if len == 0 {
+        return;
+    }
+    let current = app.wizard.selected_candidate.min(len - 1) as isize;
+    let next = (current + delta).rem_euclid(len as isize) as usize;
+    app.wizard.selected_candidate = next;
+    let version = app.wizard.candidates[next].version.clone();
+    app.wizard.set_version(&version);
+}
+
+fn wizard_prepare(app: &mut App) {
+    match app.wizard_prepare() {
+        Ok(message) => app.notify(NoticeLevel::Info, message),
+        Err(error) => {
+            app.wizard.error = Some(error.to_string());
+            app.notify(NoticeLevel::Error, error.to_string());
+        }
+    }
+}
+
+fn wizard_apply(app: &mut App) {
+    match app.wizard_apply() {
+        Ok(message) => app.notify(NoticeLevel::Info, message),
+        Err(error) => {
+            app.wizard.error = Some(error.to_string());
+            app.notify(NoticeLevel::Error, error.to_string());
+        }
+    }
+}
+
+fn wizard_commit(app: &mut App) {
+    match app.wizard_commit() {
+        Ok(message) => {
+            app.wizard.error = None;
+            app.notify(NoticeLevel::Success, format!("committed: {message}"));
+        }
+        Err(error) => {
+            app.wizard.error = Some(error.to_string());
+            app.notify(NoticeLevel::Error, error.to_string());
+        }
+    }
+}
+
+fn wizard_undo(app: &mut App) {
+    match app.wizard_undo() {
+        Ok(message) => {
+            app.wizard.error = None;
+            app.notify(NoticeLevel::Success, message);
+        }
+        Err(error) => {
+            app.wizard.error = Some(error.to_string());
+            app.notify(NoticeLevel::Error, error.to_string());
+        }
+    }
+}
+
+fn wizard_key(app: &mut App, ui: &mut UiState, key: KeyEvent) -> KeyOutcome {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl {
+        match key.code {
+            KeyCode::Char('c') => app.request_quit(),
+            KeyCode::Char('r') => {
+                app.wizard_start_discovery();
+                app.notify(
+                    NoticeLevel::Info,
+                    "scanning GitHub and xbps-src update-check...",
+                );
+            }
+            _ => {}
+        }
+        return KeyOutcome::Continue;
+    }
+    match key.code {
+        KeyCode::Esc => {
+            app.wizard.open = false;
+            app.notify(NoticeLevel::Info, "update wizard closed");
+        }
+        KeyCode::Tab => app.wizard.next_focus(1),
+        KeyCode::BackTab => app.wizard.next_focus(-1),
+        _ => match app.wizard.focus {
+            WizardFocus::Version => match key.code {
+                KeyCode::Char(c) => app.wizard.insert_char(c),
+                KeyCode::Backspace => app.wizard.backspace(),
+                KeyCode::Delete => app.wizard.backspace(),
+                KeyCode::Left => app.wizard.left(),
+                KeyCode::Right => app.wizard.right(),
+                KeyCode::Home => app.wizard.home(),
+                KeyCode::End => app.wizard.end(),
+                KeyCode::Enter => wizard_prepare(app),
+                KeyCode::Up => wizard_select_candidate(app, -1),
+                KeyCode::Down => wizard_select_candidate(app, 1),
+                _ => {}
+            },
+            WizardFocus::Candidates => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => wizard_select_candidate(app, -1),
+                KeyCode::Down | KeyCode::Char('j') => wizard_select_candidate(app, 1),
+                KeyCode::Home => {
+                    if !app.wizard.candidates.is_empty() {
+                        app.wizard.selected_candidate = 0;
+                        let version = app.wizard.candidates[0].version.clone();
+                        app.wizard.set_version(&version);
+                    }
+                }
+                KeyCode::End => {
+                    if !app.wizard.candidates.is_empty() {
+                        let last = app.wizard.candidates.len() - 1;
+                        app.wizard.selected_candidate = last;
+                        let version = app.wizard.candidates[last].version.clone();
+                        app.wizard.set_version(&version);
+                    }
+                }
+                KeyCode::Enter => app.wizard.focus = WizardFocus::Version,
+                KeyCode::Char('p') => wizard_prepare(app),
+                KeyCode::Char('r') => app.wizard_start_discovery(),
+                _ => {}
+            },
+            WizardFocus::Preview => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => ui.wizard.scroll(-1),
+                KeyCode::Down | KeyCode::Char('j') => ui.wizard.scroll(1),
+                KeyCode::PageUp => {
+                    let total = ui.wizard.total;
+                    ui.wizard.page(-1, total);
+                }
+                KeyCode::PageDown => {
+                    let total = ui.wizard.total;
+                    ui.wizard.page(1, total);
+                }
+                KeyCode::Home => ui.wizard.home(),
+                KeyCode::End => {
+                    let total = ui.wizard.total;
+                    ui.wizard.end(total);
+                }
+                KeyCode::Enter => wizard_apply(app),
+                KeyCode::Char('p') => wizard_prepare(app),
+                KeyCode::Char('r') => app.wizard_start_discovery(),
+                KeyCode::Char('c') => wizard_commit(app),
+                KeyCode::Char('u') => wizard_undo(app),
+                _ => {}
+            },
+        },
+    }
+    KeyOutcome::Continue
+}
+
+fn save_editor(app: &mut App) {
+    match app.editor_save() {
+        Ok(message) => app.notify(NoticeLevel::Success, message),
+        Err(error) => app.notify(NoticeLevel::Error, error.to_string()),
+    }
+}
+
+fn editor_key(app: &mut App, ui: &mut UiState, key: KeyEvent) -> KeyOutcome {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl {
+        match key.code {
+            KeyCode::Char('c') => app.request_quit(),
+            KeyCode::Char('s') => save_editor(app),
+            KeyCode::Char('z') => {
+                let ws = app.active_workspace().cloned();
+                let undo = app.editor.as_mut().is_some_and(|session| session.undo());
+                if let Some(session) = app.editor.as_mut() {
+                    if undo {
+                        session.refresh_validation(ws.as_ref());
+                        session.message = Some("undo".into());
+                    } else {
+                        session.message = Some("nothing to undo".into());
+                    }
+                }
+            }
+            KeyCode::Char('y') => {
+                let ws = app.active_workspace().cloned();
+                let redo = app.editor.as_mut().is_some_and(|session| session.redo());
+                if let Some(session) = app.editor.as_mut() {
+                    if redo {
+                        session.refresh_validation(ws.as_ref());
+                        session.message = Some("redo".into());
+                    } else {
+                        session.message = Some("nothing to redo".into());
+                    }
+                }
+            }
+            KeyCode::Char('f') => {
+                if let Some(session) = app.editor.as_mut() {
+                    session.mode = EditorMode::Search;
+                    session.search_query.clear();
+                    session.message =
+                        Some("search: type text, Enter finds next, Esc leaves".into());
+                }
+            }
+            KeyCode::Char('u') => {
+                let ws = app.active_workspace().cloned();
+                if let Some(session) = app.editor.as_mut() {
+                    if session.mode == EditorMode::Form {
+                        session.set_field_value("", ws.as_ref());
+                    }
+                }
+            }
+            _ => {}
+        }
+        return KeyOutcome::Continue;
+    }
+
+    let ws = app.active_workspace().cloned();
+
+    match key.code {
+        KeyCode::Esc => {
+            if let Some(session) = app.editor.as_mut() {
+                if session.mode != EditorMode::Raw {
+                    session.mode = EditorMode::Raw;
+                    session.message = None;
+                    return KeyOutcome::Continue;
+                }
+            }
+            if let Err(error) = app.close_editor(false) {
+                app.notify(NoticeLevel::Error, error.to_string());
+            }
+            return KeyOutcome::Continue;
+        }
+        KeyCode::F(2) => {
+            if let Some(session) = app.editor.as_mut() {
+                session.mode = match (session.kind, session.mode) {
+                    (EditorKind::Template, EditorMode::Raw) => EditorMode::Form,
+                    (EditorKind::Template, EditorMode::Form) => EditorMode::Snippets,
+                    (EditorKind::Template, EditorMode::Snippets) => EditorMode::Raw,
+                    (EditorKind::Patch, EditorMode::Raw) => EditorMode::Snippets,
+                    (EditorKind::Patch, EditorMode::Snippets) => EditorMode::Raw,
+                    (_, other) => other,
+                };
+                session.message = Some(match session.mode {
+                    EditorMode::Raw => "raw text mode".into(),
+                    EditorMode::Form => {
+                        "form mode — Up/Down choose field, Tab next, type to edit".into()
+                    }
+                    EditorMode::Snippets => "snippets — Up/Down choose, Enter inserts".into(),
+                    EditorMode::Search => "search".into(),
+                });
+            }
+            return KeyOutcome::Continue;
+        }
+        KeyCode::F(5) => {
+            save_editor(app);
+            return KeyOutcome::Continue;
+        }
+        _ => {}
+    }
+
+    let mode = app
+        .editor
+        .as_ref()
+        .map(|session| session.mode)
+        .unwrap_or(EditorMode::Raw);
+
+    match mode {
+        EditorMode::Raw => {
+            let Some(session) = app.editor.as_mut() else {
+                return KeyOutcome::Continue;
+            };
+            match key.code {
+                KeyCode::Char(c) => session.insert_char(c, ws.as_ref()),
+                KeyCode::Enter => session.insert_char('\n', ws.as_ref()),
+                KeyCode::Tab => session.insert_char('\t', ws.as_ref()),
+                KeyCode::Backspace => session.backspace(ws.as_ref()),
+                KeyCode::Delete => session.delete(ws.as_ref()),
+                KeyCode::Left => session.buffer.move_left(),
+                KeyCode::Right => session.buffer.move_right(),
+                KeyCode::Up => session.buffer.move_up(),
+                KeyCode::Down => session.buffer.move_down(),
+                KeyCode::Home => session.buffer.move_home(),
+                KeyCode::End => session.buffer.move_end(),
+                KeyCode::PageUp => session.buffer.move_page(-1, 15),
+                KeyCode::PageDown => session.buffer.move_page(1, 15),
+                _ => {}
+            }
+        }
+        EditorMode::Search => {
+            let Some(session) = app.editor.as_mut() else {
+                return KeyOutcome::Continue;
+            };
+            match key.code {
+                KeyCode::Char(c) => {
+                    session.search_query.push(c);
+                    session.message = None;
+                }
+                KeyCode::Backspace => {
+                    session.search_query.pop();
+                }
+                KeyCode::Enter => {
+                    let query = session.search_query.clone();
+                    if session.find_next(&query) {
+                        let line = session.buffer.cursor_line + 1;
+                        session.message = Some(format!("match on line {line}"));
+                    } else {
+                        session.message = Some(format!("not found: {query}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        EditorMode::Form => {
+            let Some(session) = app.editor.as_mut() else {
+                return KeyOutcome::Continue;
+            };
+            let len = session.fields.len();
+            if len == 0 {
+                session.mode = EditorMode::Raw;
+                return KeyOutcome::Continue;
+            }
+            session.field_index = session.field_index.min(len - 1);
+            match key.code {
+                KeyCode::Up => {
+                    session.field_index = if session.field_index == 0 {
+                        len - 1
+                    } else {
+                        session.field_index - 1
+                    };
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    session.field_index = (session.field_index + 1) % len;
+                }
+                KeyCode::BackTab => {
+                    session.field_index = if session.field_index == 0 {
+                        len - 1
+                    } else {
+                        session.field_index - 1
+                    };
+                }
+                KeyCode::Backspace => session.edit_field_backspace(ws.as_ref()),
+                KeyCode::Enter => {
+                    session.field_index = (session.field_index + 1) % len;
+                }
+                KeyCode::Char(c) => session.edit_field_char(c, ws.as_ref()),
+                _ => {}
+            }
+        }
+        EditorMode::Snippets => {
+            let Some(session) = app.editor.as_mut() else {
+                return KeyOutcome::Continue;
+            };
+            let len = session.snippets().len();
+            if len == 0 {
+                return KeyOutcome::Continue;
+            }
+            session.snippet_index = session.snippet_index.min(len - 1);
+            match key.code {
+                KeyCode::Up => {
+                    session.snippet_index = if session.snippet_index == 0 {
+                        len - 1
+                    } else {
+                        session.snippet_index - 1
+                    };
+                }
+                KeyCode::Down => {
+                    session.snippet_index = (session.snippet_index + 1) % len;
+                }
+                KeyCode::Home => session.snippet_index = 0,
+                KeyCode::End => session.snippet_index = len - 1,
+                KeyCode::Enter => {
+                    let name = session.snippets()[session.snippet_index].name;
+                    session.insert_snippet(ws.as_ref());
+                    session.message = Some(format!("inserted snippet: {name}"));
+                }
+                _ => {}
+            }
+        }
+    }
+    let _ = ui;
     KeyOutcome::Continue
 }
 
@@ -406,7 +831,7 @@ fn focused_key(app: &mut App, ui: &mut UiState, key: KeyEvent) {
         PanelId::GitSummary => text_key(&mut ui.text.git_summary, key),
         PanelId::GitDiff => text_key(&mut ui.text.git_diff, key),
         PanelId::Settings => text_key(&mut ui.text.settings, key),
-        PanelId::Help | PanelId::Confirm | PanelId::Palette => {}
+        PanelId::Help | PanelId::Confirm | PanelId::Palette | PanelId::Inspect => {}
         PanelId::DashboardHost | PanelId::DashboardMetrics => {}
     }
 }
@@ -518,6 +943,38 @@ fn char_byte(text: &str, char_index: usize) -> usize {
 // ---- mouse ---------------------------------------------------------------
 
 pub fn handle_mouse(app: &mut App, ui: &mut UiState, mouse: MouseEvent) {
+    if app.inspect.is_some() {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => ui.inspect.scroll(-3),
+            MouseEventKind::ScrollDown => ui.inspect.scroll(3),
+            _ => {}
+        }
+        return;
+    }
+    if app.wizard.open {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => ui.wizard.scroll(-3),
+            MouseEventKind::ScrollDown => ui.wizard.scroll(3),
+            _ => {}
+        }
+        return;
+    }
+    if app.editor.is_some() {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                if let Some(session) = app.editor.as_mut() {
+                    session.buffer.move_page(-1, 3);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if let Some(session) = app.editor.as_mut() {
+                    session.buffer.move_page(1, 3);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
     match mouse.kind {
         MouseEventKind::ScrollUp => {
             let id = ui
@@ -599,6 +1056,7 @@ fn scroll_panel_id(app: &mut App, ui: &mut UiState, panel: PanelId, delta: isize
         PanelId::GitDiff => ui.text.git_diff.scroll(delta),
         PanelId::Settings => ui.text.settings.scroll(delta),
         PanelId::Help => ui.help.scroll(delta),
+        PanelId::Inspect => ui.inspect.scroll(delta),
         PanelId::Palette => {
             let len = palette_matches(&ui.palette.query).len();
             if len > 0 {

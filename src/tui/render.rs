@@ -19,7 +19,8 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::app::{App, Screen};
+use crate::app::{App, InspectView, Screen, WizardFocus};
+use crate::editor::{EditorMode, EditorSession};
 use crate::events::NoticeLevel;
 use crate::models::{BuildOp, PackageEntry, Severity, UpdateStatus};
 use crate::tui::input::{palette_matches, PALETTE_COMMANDS};
@@ -76,6 +77,18 @@ pub fn render(frame: &mut Frame, app: &App, ui: &mut UiState) {
     // Overlays own the mouse while they are visible. Clearing the base
     // screen's hit regions prevents clicks from falling through to controls
     // hidden behind the popup.
+    if let Some(inspect) = &app.inspect {
+        ui.mouse.clear();
+        render_inspect(frame, area, inspect, ui, theme);
+    }
+    if app.wizard.open {
+        ui.mouse.clear();
+        render_wizard(frame, area, app, ui, theme);
+    }
+    if let Some(session) = &app.editor {
+        ui.mouse.clear();
+        render_editor(frame, area, session, theme);
+    }
     if app.help {
         ui.mouse.clear();
         render_help(frame, area, app, ui, theme);
@@ -956,12 +969,18 @@ fn render_build_phases(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiStat
             )))
         })
         .collect();
+    let flags = app.settings.build_flags.describe();
+    let title = if flags == "none" {
+        " xbps-src phases ".to_string()
+    } else {
+        format!(" phases · {} ", truncate(&flags, 12))
+    };
     render_list_panel(
         frame,
         area,
         ui,
         PanelId::BuildPhases,
-        " xbps-src phases ",
+        &title,
         ListContent {
             items,
             selected: Some(app.build_op_index),
@@ -1118,8 +1137,18 @@ fn render_diagnostics(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState
         .findings
         .iter()
         .map(|finding| {
+            let location = finding
+                .line
+                .filter(|line| *line > 0)
+                .map(|line| format!("L{line:<3}"))
+                .unwrap_or_else(|| "     ".into());
             ListItem::new(Line::from(Span::styled(
-                format!(" {} {}", severity_mark(finding.severity), finding.title),
+                format!(
+                    " {} {} {}",
+                    severity_mark(finding.severity),
+                    location,
+                    finding.title
+                ),
                 Style::default().fg(severity_color(finding.severity, theme)),
             )))
         })
@@ -1357,14 +1386,30 @@ GLOBAL KEYS
   Ctrl+K            command palette (type to filter, Enter to run)
   ? or F1           open or close this guide (scrollable)
   1..9, 0           jump straight to a screen
-  e                 edit selected template (also works from Patches screen)
+  e                 edit selected template externally (also from Patches)
+  E                 edit selected template/patch in the built-in editor
   v                 validate selected template
+  l                 run xlint on the selected template (line-numbered findings)
   b                 build selected package with highlighted phase
   x                 cancel active build
   u                 check upstream updates for selected package
+  U                 open the guided update wizard for the selected package
   r                 rescan workspace data (templates, builds, .xbps outputs)
   t                 toggle dark/light theme while on Settings
   q / Ctrl+C        quit (asks before quitting during an active build)
+
+OVERLAY KEYS
+  Update wizard: Tab switches between version box, candidates and preview.
+    Type a version or pick a candidate with Up/Down. Enter or p prepares the
+    plan (downloads distfiles, hashes them, builds the preview). On the
+    preview: Enter applies, p re-prepares, c commits, u restores the backup,
+    r re-runs discovery, Esc closes.
+  Built-in editor: type in RAW; F2 cycles RAW -> FORM -> SNIPPETS (patches:
+    RAW -> SNIPPETS). In FORM, Up/Down/Tab pick a field, typing edits only
+    that top-level assignment and Ctrl+U clears it. In SNIPPETS, Enter inserts.
+    Ctrl+F search, Ctrl+Z / Ctrl+Y undo/redo, Ctrl+S or F5 save (with a
+    timestamped backup), Esc returns to RAW or closes (twice if modified).
+  Query / inspect overlay: Up/Down/PgUp/PgDn/Home/End scroll, Esc closes.
 
 MOUSE
   Wheel scrolls the panel under the pointer. Click screens, tabs, list
@@ -1393,9 +1438,11 @@ COMMANDS
   :pkg duplicate <src> <dst>         copy package directory, rewrite pkgname
   :pkg rename <old> <new>            move directory, rewrite pkgname
   :pkg open <name>                   select package and open Template
-  :template edit | validate          edit or statically validate template
+  :template edit | validate          edit (external) or validate template
+  :template studio                   built-in template editor (raw/form/snippets)
   :deps | :deps cycles               dependency view or cycle analysis
   :patch list                        open Patches
+  :patch studio [name.patch]         built-in patch editor (raw/snippets)
   :patch new <name>.patch            create draft patch for selected package
   :patch from-git <name>.patch [file]
                                      save git diff (workspace or extracted source)
@@ -1429,6 +1476,18 @@ COMMANDS
   :release info <name>               query package metadata with xbps-query
   :update check [name]               compare template with upstream GitHub
   :update open                       open package GitHub page in browser
+  :update wizard [pkg]               guided update: discover, preview, hash,
+                                     apply, fetch/extract/patch, test, commit
+  :lint [staged] [pkg]               run xlint (working tree or git index) and
+                                     open line-numbered findings on Diagnostics
+  :flags                             show persisted xbps-src build flags
+  :flags [clear|-Q|-K|-f|-g|-o ...|-m ...|-a ...|-t|-r ...]
+                                     set xbps-src flags (saved in settings)
+  :xbps show|show-files|show-options|show-deps|show-makedepends|
+        show-shlib-provides|show-shlib-requires|show-avail|
+        consistency-check [pkg]      run an xbps-src query target
+  :xbps inspect [pkg|file.xbps]      inspect a built .xbps (files and metadata)
+  :xbps install-test [pkg]           solver dry-run + sandbox root install test
   :quit | :q                         exit VoidForge
 
 WORKFLOWS
@@ -1449,6 +1508,42 @@ WORKFLOWS
   Updates
     screen 3 select package -> u; detail pane shows upstream status, latest
     version, homepage, GitHub link and checksum validity. :update open opens browser.
+    For a full update use U (update wizard): discovery tries the GitHub API and
+    ./xbps-src update-check <pkg> and always accepts a manually typed version.
+    The preview lists version, revision -> 1, each rewritten distfile (keeping
+    ${version} and URL>filename forms, preserving `@` content checksums) and
+    the freshly downloaded SHA-256 checksums. Nothing is written before Enter.
+    Applying saves a backup under hostdir/voidforge/backups and edits only
+    top-level assignments (comments and functions stay intact). It then runs
+    xlint and static validation, followed by xbps-src fetch, extract and
+    patch; validation errors stop before fetch, and any failures open
+    Diagnostics with the findings and log evidence. Success starts
+    xbps-src -Q pkg automatically. Press c to commit with the standard
+    "pkgname: update to x.y.z" message, or u to restore the backup.
+
+  Built-in editor and xlint
+    E opens the built-in studio (or :template studio / :patch studio fix.patch).
+    Raw editing, form fields for version/revision/short_desc/maintainer/license/
+    homepage/distfiles/checksum/depends*/build_style/build_options, snippets for
+    subpackages, hooks, alternatives, shlib_provides, provides, replaces and
+    patch headers, plus search, undo/redo, live validation and backup on save.
+    l or :lint runs xlint (or xlint :pkg on the git index with `staged`) and
+    adds common-template checks: zero/missing revision, missing or malformed
+    checksum, count mismatch, hard-coded versions in distfiles, nocheck or
+    make_check=no without a comment, short_desc style, vlicense hints and
+    subpackage pkgdesc. Findings carry real line numbers on Diagnostics.
+
+  Testing and quality
+    :flags sets xbps-src flags persisted across runs: -Q check target, -K check
+    with dependencies, -f force stage, -g debug packages, -o build options,
+    -m masterdir (glibc/musl), -a cross architecture, -t temporary masterdir
+    and -r alternate repository. Flags apply to builds, wizard stages and
+    queries. :xbps runs show/show-files/show-options/show-deps/show-makedepends/
+    show-shlib-provides/show-shlib-requires/show-avail/consistency-check and
+    shows the output in a scrollable overlay. :xbps inspect reads a built .xbps
+    (members, props.plist, files.plist, xbps-query metadata, dependency diff);
+    :xbps install-test runs an xbps-install solver dry-run plus a throwaway
+    sandbox install into hostdir under the logs directory.
   Git and releases
     screen 9 or :git status loads changes/diff in the background; use buttons or
     :git stage <path>, :git commit <message>, :git push. Build pkg then use
@@ -1472,6 +1567,594 @@ SETTINGS AND FILES
 "#,
         version = crate::VERSION
     )
+}
+
+// ---- Inspect / query output overlay --------------------------------------
+
+fn render_inspect(
+    frame: &mut Frame,
+    area: Rect,
+    view: &InspectView,
+    ui: &mut UiState,
+    theme: Theme,
+) {
+    let popup = centered(area, 94, 90);
+    frame.render_widget(Clear, popup);
+    let title = format!(
+        " {} · Esc/q closes · ↑↓ PgUp PgDn scroll ",
+        truncate(&view.title, popup.width.saturating_sub(36) as usize)
+    );
+    let block = panel(&title, theme, true);
+    let inner = block.inner(popup);
+    if inner.width > 0 && inner.height > 0 {
+        ui.inspect.viewport = inner.height as usize;
+        let (_, rows) = ui.inspect.visible(&view.text, inner.width as usize);
+        let lines: Vec<Line> = rows
+            .iter()
+            .map(|row| styled_text_line(row, theme))
+            .collect();
+        frame.render_widget(Paragraph::new(Text::from(lines)).block(block), popup);
+        ui.mouse.push(inner, HitId::Panel(PanelId::Inspect));
+    } else {
+        frame.render_widget(block, popup);
+    }
+}
+
+// ---- Update wizard overlay ------------------------------------------------
+
+fn render_wizard(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState, theme: Theme) {
+    let wizard = &app.wizard;
+    let popup = centered(area, 92, 90);
+    frame.render_widget(Clear, popup);
+    let block = panel(
+        &format!(" Update wizard — {} ", wizard.package),
+        theme,
+        true,
+    );
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width < 10 || inner.height < 6 {
+        return;
+    }
+
+    let status = if wizard.staging {
+        "applying to disk; running fetch, extract and patch...".to_string()
+    } else if wizard.prepare_running {
+        "preparing plan: downloading distfiles and computing checksums...".to_string()
+    } else if wizard.discovery_running {
+        "discovering versions via GitHub API and xbps-src update-check...".to_string()
+    } else if let Some(plan) = &wizard.plan {
+        if plan.ready {
+            if wizard.applied_version.is_some() {
+                "applied — c commits, u restores the backup, Esc closes".to_string()
+            } else {
+                "plan ready — review the preview, then Enter applies".to_string()
+            }
+        } else {
+            format!(
+                "plan has {} error(s) — fix the reason and press p to re-prepare",
+                plan.errors.len()
+            )
+        }
+    } else if let Some(error) = &wizard.error {
+        format!("error: {error}")
+    } else {
+        "type or pick a version, then press Enter (or p) to prepare".to_string()
+    };
+
+    let header_text = format!(
+        "Package     {}\nOld version {} (revision {})\nTemplate    {}\nStatus      {}",
+        wizard.package,
+        if wizard.old_version.is_empty() {
+            "(none)"
+        } else {
+            &wizard.old_version
+        },
+        if wizard.old_revision.is_empty() {
+            "-"
+        } else {
+            &wizard.old_revision
+        },
+        wizard
+            .template_path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "-".into()),
+        status
+    );
+    let header_lines: Vec<Line> = header_text
+        .lines()
+        .map(|line| styled_text_line(line, theme))
+        .collect();
+
+    let candidate_count = wizard.candidates.len().max(1);
+    let candidates_height = (candidate_count as u16 + 2).clamp(3, 7);
+    let chunks = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Length(3),
+        Constraint::Length(candidates_height),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    frame.render_widget(Paragraph::new(Text::from(header_lines)), chunks[0]);
+
+    // Version input with block cursor.
+    let chars: Vec<char> = wizard.version_input.chars().collect();
+    let cursor = wizard.cursor.min(chars.len());
+    let before: String = chars[..cursor].iter().collect();
+    let after: String = chars[cursor..].iter().collect();
+    let cursor_char = chars
+        .get(cursor)
+        .map(|ch| ch.to_string())
+        .unwrap_or_else(|| " ".into());
+    let input_line = Line::from(vec![
+        Span::styled(
+            format!(
+                " new: {:<10} ",
+                if wizard.old_version.is_empty() {
+                    "(none)"
+                } else {
+                    &wizard.old_version
+                }
+            ),
+            Style::default().fg(theme.muted),
+        ),
+        Span::styled(
+            format!("→  {before}"),
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            cursor_char,
+            Style::default()
+                .fg(theme.bg)
+                .bg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{after} "),
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    let version_title = match wizard.focus {
+        WizardFocus::Version => " New version · typing ",
+        _ => " New version (Tab here to type) ",
+    };
+    frame.render_widget(
+        Paragraph::new(input_line).block(panel(
+            version_title,
+            theme,
+            wizard.focus == WizardFocus::Version,
+        )),
+        chunks[1],
+    );
+
+    // Candidates.
+    let mut candidate_lines: Vec<Line> = Vec::new();
+    if wizard.candidates.is_empty() {
+        let note = if wizard.discovery_running {
+            "  scanning GitHub and xbps-src update-check...".to_string()
+        } else {
+            "  no candidates — type any version in the box above".to_string()
+        };
+        candidate_lines.push(Line::from(Span::styled(
+            note,
+            Style::default().fg(theme.muted),
+        )));
+    } else {
+        for (index, candidate) in wizard.candidates.iter().enumerate() {
+            let marker =
+                if index == wizard.selected_candidate && wizard.focus == WizardFocus::Candidates {
+                    "▸ "
+                } else if index == wizard.selected_candidate {
+                    "• "
+                } else {
+                    "  "
+                };
+            let detail = candidate.detail.clone().unwrap_or_default();
+            let style = if index == wizard.selected_candidate {
+                Style::default().bg(theme.selection).fg(theme.primary)
+            } else {
+                Style::default().fg(theme.text)
+            };
+            candidate_lines.push(Line::from(Span::styled(
+                format!(
+                    "{marker}{:<16} {:<24} {}",
+                    truncate(&candidate.version, 15),
+                    candidate.source.label(),
+                    truncate(&detail, chunks[2].width.saturating_sub(48) as usize)
+                ),
+                style,
+            )));
+        }
+    }
+    let candidates_focused = wizard.focus == WizardFocus::Candidates;
+    let candidates_block = panel(
+        " Candidates · ↑↓ pick · r rediscover · p/Enter prepare ",
+        theme,
+        candidates_focused,
+    );
+    let candidates_inner = candidates_block.inner(chunks[2]);
+    let visible_candidates = candidates_inner.height as usize;
+    let start = wizard
+        .selected_candidate
+        .saturating_sub(visible_candidates.saturating_sub(1))
+        .min(
+            candidate_lines
+                .len()
+                .saturating_sub(visible_candidates.max(1)),
+        );
+    let visible: Vec<Line> = candidate_lines
+        .into_iter()
+        .skip(start)
+        .take(visible_candidates.max(1))
+        .collect();
+    frame.render_widget(
+        Paragraph::new(Text::from(visible)).block(candidates_block),
+        chunks[2],
+    );
+
+    // Preview.
+    let mut preview_text = String::new();
+    if !wizard.notes.is_empty() && wizard.plan.is_none() {
+        preview_text.push_str("Discovery notes\n");
+        for note in &wizard.notes {
+            preview_text.push_str(&format!("  - {note}\n"));
+        }
+        preview_text.push('\n');
+    }
+    if let Some(plan) = &wizard.plan {
+        preview_text.push_str(&plan.preview());
+    } else if let Some(error) = &wizard.error {
+        preview_text.push_str(&format!("Preview unavailable\n\n{error}\n"));
+    } else if wizard.notes.is_empty() {
+        preview_text.push_str(
+            "No plan prepared yet.\n\nPress Enter in the version box to download the new distfiles and compute checksums.\nNothing on disk changes until the preview is applied.\n",
+        );
+    }
+    let preview_focused = wizard.focus == WizardFocus::Preview;
+    let preview_block = panel(" Preview · ↑↓ PgUp PgDn scroll ", theme, preview_focused);
+    let preview_inner = preview_block.inner(chunks[3]);
+    if preview_inner.width > 0 && preview_inner.height > 0 {
+        ui.wizard.viewport = preview_inner.height as usize;
+        let (_, rows) = ui
+            .wizard
+            .visible(&preview_text, preview_inner.width as usize);
+        let lines: Vec<Line> = rows
+            .iter()
+            .map(|row| styled_text_line(row, theme))
+            .collect();
+        frame.render_widget(
+            Paragraph::new(Text::from(lines)).block(preview_block),
+            chunks[3],
+        );
+    } else {
+        frame.render_widget(preview_block, chunks[3]);
+    }
+
+    let hint = if preview_focused {
+        "Tab focus · ↑↓ scroll · Enter apply · p re-prepare · c commit · u undo · r rediscover · Esc close"
+    } else if wizard.focus == WizardFocus::Candidates {
+        "Tab focus · ↑↓ pick candidate · Enter type version · p/Enter prepare · r rediscover · Esc close"
+    } else {
+        "Tab focus · type version · ↑↓ candidate · Enter prepare · r rediscover · Esc close"
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate(hint, inner.width as usize),
+            Style::default().fg(theme.muted),
+        )),
+        chunks[4],
+    );
+}
+
+// ---- Built-in editor overlay ----------------------------------------------
+
+fn render_editor(frame: &mut Frame, area: Rect, session: &EditorSession, theme: Theme) {
+    let popup = centered(area, 96, 94);
+    frame.render_widget(Clear, popup);
+    let mode = match session.mode {
+        EditorMode::Raw => "RAW",
+        EditorMode::Form => "FORM",
+        EditorMode::Snippets => "SNIPPETS",
+        EditorMode::Search => "SEARCH",
+    };
+    let dirty = if session.dirty { "  ● modified" } else { "" };
+    let title = format!(" {}  [{mode}]{dirty} ", session.title());
+    let block = panel(
+        &truncate(&title, popup.width.saturating_sub(2) as usize),
+        theme,
+        true,
+    );
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let status_height = inner.height.min(3);
+    let chunks =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(status_height)]).split(inner);
+    let body = chunks[0];
+    let status_area = chunks[1];
+    let body_height = body.height as usize;
+    let width = body.width as usize;
+
+    let lines: Vec<Line> = match session.mode {
+        EditorMode::Raw | EditorMode::Search => editor_buffer_lines(session, body_height, theme),
+        EditorMode::Form => editor_form_lines(session, body_height, width, theme),
+        EditorMode::Snippets => editor_snippet_lines(session, body_height, width, theme),
+    };
+    frame.render_widget(Paragraph::new(Text::from(lines)), body);
+
+    let (errors, warnings) = session.counts();
+    let validation_line = if session.validation.is_empty() {
+        "Validation  clean".to_string()
+    } else {
+        let first = session
+            .validation
+            .iter()
+            .find(|item| item.severity == Severity::Error)
+            .or_else(|| session.validation.first())
+            .map(|item| {
+                let where_ = item
+                    .line
+                    .filter(|line| *line > 0)
+                    .map(|line| format!("L{line}: "))
+                    .unwrap_or_default();
+                format!("{where_}{}", item.title)
+            })
+            .unwrap_or_default();
+        format!("Validation  {errors} error(s), {warnings} warning(s)  ·  {first}")
+    };
+    let message_line = if session.mode == EditorMode::Search {
+        format!("Search: {}█", session.search_query)
+    } else if let Some(message) = &session.message {
+        message.clone()
+    } else {
+        match session.mode {
+            EditorMode::Raw => format!(
+                "Editing {}  ·  line {} col {}",
+                session.path.display(),
+                session.buffer.cursor_line + 1,
+                session.buffer.cursor_col + 1
+            ),
+            EditorMode::Form => {
+                let field = session.fields.get(session.field_index);
+                match field {
+                    Some(field) => format!(
+                        "Field {}/{}  {} — {}  ·  value: {}",
+                        session.field_index + 1,
+                        session.fields.len(),
+                        field.key,
+                        field.hint,
+                        if field.value.is_empty() {
+                            "(empty)"
+                        } else {
+                            &field.value
+                        }
+                    ),
+                    None => "No form fields".into(),
+                }
+            }
+            EditorMode::Snippets => {
+                let snippet = session.snippets().get(session.snippet_index);
+                match snippet {
+                    Some(snippet) => format!("Snippet: {} — {}", snippet.name, snippet.description),
+                    None => "No snippets".into(),
+                }
+            }
+            EditorMode::Search => String::new(),
+        }
+    };
+    let hint = match session.mode {
+        EditorMode::Raw => "type · arrows/Home/End/PgUp/PgDn · F2 form/snippets · Ctrl+F search · Ctrl+Z/Y undo/redo · Ctrl+S/F5 save · Esc close",
+        EditorMode::Form => "↑↓/Tab field · type edits the field · Ctrl+U clears · Backspace deletes · F2 snippets · Ctrl+S/F5 save · Esc raw",
+        EditorMode::Snippets => "↑↓ choose · Enter insert · F2 raw · Ctrl+S/F5 save · Esc raw",
+        EditorMode::Search => "type query · Enter next match · Backspace deletes · Esc back to raw",
+    };
+    let status_lines = vec![
+        Line::from(Span::styled(
+            truncate(&message_line, status_area.width.saturating_sub(1) as usize),
+            Style::default().fg(theme.primary),
+        )),
+        Line::from(Span::styled(
+            truncate(
+                &validation_line,
+                status_area.width.saturating_sub(1) as usize,
+            ),
+            Style::default().fg(if errors > 0 {
+                theme.error
+            } else if warnings > 0 {
+                theme.warning
+            } else {
+                theme.success
+            }),
+        )),
+        Line::from(Span::styled(
+            truncate(hint, status_area.width.saturating_sub(1) as usize),
+            Style::default().fg(theme.muted),
+        )),
+    ];
+    let status_block = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(theme.border));
+    frame.render_widget(
+        Paragraph::new(Text::from(status_lines)).block(status_block),
+        status_area,
+    );
+}
+
+fn editor_buffer_lines(session: &EditorSession, height: usize, theme: Theme) -> Vec<Line<'static>> {
+    let height = height.max(1);
+    let line_count = session.buffer.line_count();
+    let cursor_line = session.buffer.cursor_line.min(line_count.saturating_sub(1));
+    let cursor_col = session.buffer.cursor_col;
+    let margin = 3.min(height.saturating_sub(1));
+    let ideal = if cursor_line + margin >= height {
+        cursor_line + margin + 1 - height
+    } else {
+        0
+    };
+    let max_top = line_count.saturating_sub(height);
+    let top = ideal.min(max_top);
+    let digits = line_count.to_string().len().max(3);
+    let mut lines = Vec::new();
+    for (index, raw) in session
+        .buffer
+        .lines
+        .iter()
+        .enumerate()
+        .skip(top)
+        .take(height)
+    {
+        let mut spans = vec![Span::styled(
+            format!("{:>digits$} │ ", index + 1),
+            Style::default().fg(theme.muted),
+        )];
+        if index == cursor_line {
+            let chars: Vec<char> = raw.chars().collect();
+            let col = cursor_col.min(chars.len());
+            let expand = |slice: &[char]| -> String {
+                slice
+                    .iter()
+                    .map(|ch| {
+                        if *ch == '\t' {
+                            "    ".to_string()
+                        } else {
+                            ch.to_string()
+                        }
+                    })
+                    .collect()
+            };
+            let before = expand(&chars[..col]);
+            spans.push(Span::styled(before, Style::default().fg(theme.text)));
+            let cursor_text = chars
+                .get(col)
+                .map(|ch| {
+                    if *ch == '\t' {
+                        "    ".to_string()
+                    } else {
+                        ch.to_string()
+                    }
+                })
+                .unwrap_or_else(|| "█".into());
+            spans.push(Span::styled(
+                cursor_text,
+                Style::default()
+                    .fg(theme.bg)
+                    .bg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            let after = expand(&chars[(col + 1).min(chars.len())..]);
+            spans.push(Span::styled(after, Style::default().fg(theme.text)));
+        } else {
+            spans.push(Span::styled(
+                raw.replace('\t', "    "),
+                Style::default().fg(theme.text),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+fn editor_form_lines(
+    session: &EditorSession,
+    height: usize,
+    width: usize,
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    let total = session.fields.len();
+    if total == 0 {
+        return vec![Line::from(Span::styled(
+            "No editable fields in this document.",
+            Style::default().fg(theme.muted),
+        ))];
+    }
+    let visible = height.max(1);
+    let selected = session.field_index.min(total - 1);
+    let top = if total > visible {
+        selected.saturating_sub(visible / 2).min(total - visible)
+    } else {
+        0
+    };
+    let mut lines = Vec::new();
+    for (index, field) in session.fields.iter().enumerate().skip(top).take(visible) {
+        let is_selected = index == selected;
+        let marker = if is_selected { "▸ " } else { "  " };
+        let status = if field.present { "" } else { "  (unset)" };
+        let prefix = format!("{marker}{:<22} ", field.key);
+        let value_room = width.saturating_sub(prefix.chars().count() + status.chars().count() + 2);
+        let value = if field.value.is_empty() {
+            "—".to_string()
+        } else {
+            truncate(&field.value, value_room.max(4))
+        };
+        let style = if is_selected {
+            Style::default()
+                .bg(theme.selection)
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD)
+        } else if field.present {
+            Style::default().fg(theme.text)
+        } else {
+            Style::default().fg(theme.muted)
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{prefix}{value}{status}"),
+            style,
+        )));
+    }
+    lines
+}
+
+fn editor_snippet_lines(
+    session: &EditorSession,
+    height: usize,
+    width: usize,
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    let snippets = session.snippets();
+    let selected = session.snippet_index.min(snippets.len().saturating_sub(1));
+    let mut lines: Vec<Line> = Vec::new();
+    for (index, snippet) in snippets.iter().enumerate() {
+        let marker = if index == selected { "▸ " } else { "  " };
+        let style = if index == selected {
+            Style::default()
+                .bg(theme.selection)
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text)
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{marker}{:<26} {}",
+                truncate(snippet.name, 25),
+                truncate(snippet.description, width.saturating_sub(32).max(8))
+            ),
+            style,
+        )));
+    }
+    if let Some(snippet) = snippets.get(selected) {
+        if height > lines.len() + 1 {
+            lines.push(Line::from(""));
+            let body = crate::editor::render_snippet(snippet, &session.package);
+            for body_line in body.lines().take(height.saturating_sub(lines.len())) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {}", truncate(body_line, width.saturating_sub(4).max(4))),
+                    Style::default().fg(theme.muted),
+                )));
+            }
+        }
+    }
+    lines
 }
 
 fn render_confirm(frame: &mut Frame, area: Rect, confirm: &crate::app::Confirm, theme: Theme) {
@@ -1903,6 +2586,98 @@ mod tests {
     }
 
     #[test]
+    fn overlays_render_at_all_sizes() {
+        use crate::models::Workspace;
+        use crate::wizard::{VersionCandidate, VersionSource};
+
+        let root = std::env::temp_dir().join(format!("vf-render-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("srcpkgs/foo")).unwrap();
+        let path = root.join("srcpkgs/foo/template");
+        std::fs::write(
+            &path,
+            "# Template file for 'foo'\npkgname=foo\nversion=1.0\nrevision=1\nshort_desc=\"Foo\"\nmaintainer=\"A <a@example.com>\"\nlicense=\"MIT\"\nhomepage=\"https://example.com\"\ndistfiles=https://example.com/foo-${version}.tar.gz\nchecksum=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbuild_style=gnu-configure\n",
+        )
+        .unwrap();
+        let ws = Workspace {
+            id: 1,
+            name: "fixture".into(),
+            path: root.clone(),
+            branch: String::new(),
+            remotes: Vec::new(),
+            valid: true,
+            created_at: String::new(),
+        };
+        let mut app = App::test_new();
+        let sizes = [(40, 15), (80, 24), (120, 40)];
+
+        app.inspect = Some(InspectView {
+            title: "xbps-src show foo".into(),
+            text: (0..80)
+                .map(|i| format!("line {i}: query output"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        });
+        for (width, height) in sizes {
+            let mut ui = UiState::new(Screen::Packages);
+            render_at(&app, &mut ui, width, height);
+            assert!(ui
+                .mouse
+                .regions
+                .iter()
+                .all(|region| matches!(region.id, HitId::Panel(PanelId::Inspect))));
+        }
+        app.inspect = None;
+
+        app.wizard.reset("foo", path.clone(), "1.0", "1");
+        app.wizard.candidates = vec![
+            VersionCandidate {
+                version: "1.1".into(),
+                source: VersionSource::XbpsSrc,
+                detail: Some("update-check".into()),
+            },
+            VersionCandidate {
+                version: "1.2".into(),
+                source: VersionSource::GitHub,
+                detail: Some("release tag".into()),
+            },
+        ];
+        app.wizard.notes.push("discovery note".into());
+        app.wizard.selected_candidate = 1;
+        app.wizard.focus = WizardFocus::Preview;
+        app.wizard.error = Some("example error".into());
+        for (width, height) in sizes {
+            let mut ui = UiState::new(Screen::Packages);
+            render_at(&app, &mut ui, width, height);
+        }
+        app.wizard.reset("foo", path.clone(), "1.0", "1");
+        for (width, height) in sizes {
+            let mut ui = UiState::new(Screen::Packages);
+            render_at(&app, &mut ui, width, height);
+        }
+        app.wizard.open = false;
+
+        for mode in [
+            EditorMode::Raw,
+            EditorMode::Form,
+            EditorMode::Snippets,
+            EditorMode::Search,
+        ] {
+            let mut session = EditorSession::open_template(&ws, "foo", &path).unwrap();
+            session.mode = mode;
+            session.search_query = "version".into();
+            session.message = Some("example message".into());
+            app.editor = Some(session);
+            for (width, height) in sizes {
+                let mut ui = UiState::new(Screen::Template);
+                render_at(&app, &mut ui, width, height);
+            }
+            app.editor = None;
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn help_text_covers_version_two_features() {
         let help = help_text();
         assert!(help.contains(&format!("VoidForge {}", crate::VERSION)));
@@ -1919,6 +2694,16 @@ mod tests {
             "branch-new",
             "hostdir/binpkgs",
             "5000",
+            ":update wizard",
+            ":template studio",
+            ":patch studio",
+            ":lint",
+            ":flags",
+            ":xbps inspect",
+            "install-test",
+            "consistency-check",
+            "Ctrl+Z",
+            "F2 cycles",
         ] {
             assert!(help.contains(needle), "help missing {needle}");
         }

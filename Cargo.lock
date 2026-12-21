@@ -1783,7 +1783,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voidforge"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "crossterm",
@@ -1791,6 +1791,7 @@ dependencies = [
  "ratatui",
  "regex",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2 0.11.1",
  "sysinfo",

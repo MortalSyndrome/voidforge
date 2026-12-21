@@ -12,7 +12,7 @@ A native Rust terminal workspace for package development, real builds, diagnosti
 ![MIT](https://img.shields.io/badge/LICENSE-MIT-2EA043?style=flat-square)
 ![Rust](https://img.shields.io/badge/RUST-1.89%2B-2EA043?style=flat-square)
 ![Void Linux](https://img.shields.io/badge/TARGET-VOID_LINUX-2EA043?style=flat-square)
-![Version](https://img.shields.io/badge/VERSION-2.0.0-2EA043?style=flat-square)
+![Version](https://img.shields.io/badge/VERSION-2.1.0-2EA043?style=flat-square)
 
 **Rust · Ratatui · Crossterm · SQLite · xbps-src**
 
@@ -26,6 +26,7 @@ A native Rust terminal workspace for package development, real builds, diagnosti
 
 - [About](#about)
 - [Project Status](#project-status)
+- [What's New in 2.1.0](#whats-new-in-210)
 - [What's New in 2.0.0](#whats-new-in-200)
 - [Features](#features)
 - [Performance and Reliability](#performance-and-reliability)
@@ -52,9 +53,9 @@ VoidForge reads real `srcpkgs` templates from disk, runs official `xbps-src` pha
 
 ## Project Status
 
-**Stable release · Version 2.0.0** — see the [latest release](https://github.com/MortalSyndrome/voidforge/releases/latest) and the [changelog](CHANGELOG.md).
+**Stable release · Version 2.1.0** — see the [latest release](https://github.com/MortalSyndrome/voidforge/releases/latest) and the [changelog](CHANGELOG.md).
 
-Version 2 is the “make it magical” release: every known 1.x bug was fixed, rough edges were removed, the interface became simpler, and a complete guide now lives inside the application itself.
+Version 2.1 completes the package workshop: a guided update wizard, a built-in template and patch editor, persisted build flags, `xlint` diagnostics with line numbers, and a real `xbps` query/inspection toolkit.
 
 | Area | Status |
 | --- | --- |
@@ -71,6 +72,20 @@ Version 2 is the “make it magical” release: every known 1.x bug was fixed, r
 | Mouse, clickable buttons and full panel navigation | Implemented |
 | Complete in-app guide (`F1` / `?`) | Implemented |
 | Always-current `voidforge` launcher + `--version` / `--help` | Implemented |
+| Guided update wizard (GitHub, `update-check`, manual) | Implemented |
+| Built-in editor (raw, form, snippets, search, undo/redo) | Implemented |
+| `xlint`, validation, `xbps` queries, `.xbps` inspection and install test | Implemented |
+| Persisted `xbps-src` build flags (`-Q`, `-K`, `-f`, `-g`, `-o`, `-m`, `-a`, `-t`, `-r`) | Implemented |
+
+## What's New in 2.1.0
+
+### Guided updates, built-in editor and quality tools
+
+- **Update wizard** — press `U`, run `:update wizard [pkg]`, or pick it from the command palette. It discovers candidate versions from the GitHub API, `xbps-src update-check` and manual input, shows a complete preview (new version, `revision=1`, rewritten distfiles with `${version}` and `URL>filename`, fresh SHA-256 checksums), and downloads distfiles in the background to hash them. Applying saves a backup under `hostdir/voidforge/backups`, edits only top-level assignments (comments and functions stay intact), runs `xlint`, static validation, `xbps-src fetch`/`extract`/`patch` with your flags, and starts a `-Q pkg` build. `c` commits with the standard `pkgname: update to x.y.z` message; `u` restores the backup; a failed stage opens Diagnostics with the real findings.
+- **Built-in editor** — press `E` or run `:template studio [pkg]`. Edit templates and patches without leaving VoidForge: raw buffer with live validation, undo/redo (`Ctrl+Z`/`Ctrl+Y`), search (`Ctrl+F`), cursor navigation, save (`Ctrl+S`/`F5`) with automatic backup, a form mode for common template fields (version, revision, `short_desc`, maintainer, license, homepage, distfiles, checksum, depends*, `build_style`, options…), and snippets for subpackages, hooks, alternatives, `shlib_provides`, `provides`, `replaces` and options. `F2` cycles modes (Raw → Form → Snippets for templates, Raw → Snippets for patches).
+- **Lint and validation** — press `l` on a template or run `:lint [staged] [pkg]`. `xlint` runs on the working tree (or the git-index-staged `:pkg` template) and every finding appears on Diagnostics with its line number, alongside automatic static checks for common template mistakes.
+- **Persisted build flags** — `:flags` (or the palette) configures `-Q`, `-K`, `-f`, `-g`, `-o <option>`, `-m <masterdir>`, `-a <arch>`, `-t` and `-r <repo>`. Flags are stored as JSON in settings and passed to every real `xbps-src` run before the target; `:flags clear` resets them, and the Build Center title shows the active flags.
+- **xbps queries and inspection** — `:xbps show|show-files|show-options|show-deps|show-makedepends|show-shlib-provides|show-shlib-requires|show-avail|consistency-check [pkg]` queries `xbps-query` against the active workspace. `:xbps inspect [pkg|file.xbps]` decompresses the zstd `.xbps` archive and reports its metadata, and `:xbps install-test [pkg]` runs a local install simulation in an isolated sandbox that is cleaned up afterwards.
 
 ## What's New in 2.0.0
 
@@ -103,8 +118,24 @@ See the [changelog](CHANGELOG.md) for the complete list.
 - Browse, search and filter real `srcpkgs` templates.
 - Create, duplicate, rename and inspect packages.
 - View package variables and subpackage functions.
-- Validate templates statically and open them in an external editor.
+- Validate templates statically and open them in an external editor or the built-in editor.
 - Click **Edit template** / **Validate template** directly on the Template screen.
+- Run `xlint` checks with line-numbered findings on Diagnostics.
+
+### Update Wizard
+- Discover candidate versions from the GitHub API, `xbps-src update-check` and manual input.
+- Preview every change — version, `revision=1`, rewritten distfiles and fresh checksums — before writing anything.
+- Hash downloaded distfiles automatically, including `@` content checksums and multiple files.
+- Apply with a backup, restore it with `u`, commit with `c` (`pkgname: update to x.y.z`), then build with `-Q pkg`.
+
+### Built-in Editor
+- Edit templates and patches in-app: raw buffer, form fields, snippets, live validation, undo/redo, search and save with backup.
+- Switch modes with `F2`; save with `Ctrl+S` or `F5`; leave overlays with `Esc`.
+
+### Quality and Testing
+- Persisted `xbps-src` flags: `-Q`, `-K`, `-f`, `-g`, `-o`, `-m`, `-a`, `-t`, `-r`.
+- `xbps-query` targets: `show`, `show-files`, `show-options`, `show-deps`, `show-makedepends`, `show-shlib-provides`, `show-shlib-requires`, `show-avail`, `consistency-check`.
+- Inspect built `.xbps` archives and test local installs in an isolated sandbox.
 
 ### Update Detection
 - Discover a package's GitHub project from `homepage` or `distfiles`.
@@ -287,6 +318,9 @@ Need help inside the app? Press `F1` or `?` for the complete guide.
 | `Ctrl+K` | Open the command palette |
 | `?` or `F1` | Open or close the complete guide |
 | `e` | Edit selected template (also works from Patches) |
+| `E` | Open the built-in template editor |
+| `U` | Open the guided update wizard |
+| `l` | Lint the selected template with `xlint` |
 | `v` | Validate selected template |
 | `b` | Build selected package with the highlighted phase |
 | `u` | Check selected package for upstream updates |
@@ -294,6 +328,12 @@ Need help inside the app? Press `F1` or `?` for the complete guide.
 | `r` | Rescan workspace data |
 | `t` | Toggle theme while on Settings |
 | `q` / `Ctrl+C` | Quit (confirmation if a build is active) |
+
+**Wizard keys** (`U`): `Tab`/`Shift+Tab` move between version, candidates and preview; `Enter` prepares the plan or applies it from the preview; `p` re-prepares; `r`/`Ctrl+R` runs discovery again; `c` commits the applied update; `u` restores the backup; `Esc` closes.
+
+**Editor keys** (`E`): `F2` cycles Raw/Form/Snippets (templates) or Raw/Snippets (patches); `Ctrl+Z`/`Ctrl+Y` undo/redo; `Ctrl+F` search; `Ctrl+S`/`F5` save with backup; `Esc` returns to Raw or closes.
+
+**Inspect overlay** (`:xbps inspect`): arrows/`j`/`k`, `PgUp`/`PgDn`, `Home`/`End` scroll; `Esc`/`q`/`Enter` closes.
 
 ### Mouse interaction
 
@@ -325,6 +365,8 @@ Need help inside the app? Press `F1` or `?` for the complete guide.
 :pkg open <name>
 :template validate
 :template edit
+:template studio [pkg]
+:lint [staged] [pkg]
 ```
 
 ### Dependencies and patches
@@ -361,6 +403,11 @@ Need help inside the app? Press `F1` or `?` for the complete guide.
 :diagnose <build-id>
 :update check [name]
 :update open
+:update wizard [pkg]
+:flags [clear|-Q|-K|-f|-g|-o <opt>|-m <dir>|-a <arch>|-t|-r <repo>]
+:xbps show|show-files|show-options|show-deps|show-makedepends|show-shlib-provides|show-shlib-requires|show-avail|consistency-check [pkg]
+:xbps inspect [pkg|file.xbps]
+:xbps install-test [pkg]
 :release list
 :release index
 :release info <name>
@@ -480,13 +527,13 @@ cargo clippy --all-targets -- -D warnings
 cargo build --release
 ```
 
-The 2.0.0 quality gate includes **66 unit tests** and **6 integration tests** against a fixture `void-packages` tree. GitHub Actions runs formatting, compilation, tests, Clippy and the release build on every push and pull request.
+The 2.1.0 quality gate includes **99 unit tests** and **7 integration tests** against a fixture `void-packages` tree. GitHub Actions runs formatting, compilation, tests, Clippy and the release build on every push and pull request.
 
 Contributions, bug reports and suggestions are welcome. When reporting an issue, include your Void Linux version, the exact steps to reproduce it, `voidforge --version` output and the relevant log lines.
 
 ## Roadmap
 
-VoidForge 2.0 delivers a complete, comfortable package-development workflow. Future work may expand package testing, template editing, dependency analysis, diagnostics and pull-request preparation. These are goals, not promises for the current release.
+VoidForge 2.1 delivers the complete package workshop: guided updates, built-in template and patch editing, linting, persisted build flags and xbps inspection. Future work may expand cross-architecture testing, dependency analysis, diagnostics and pull-request preparation. These are goals, not promises for the current release.
 
 The guiding principle remains: **more capability without unnecessary complexity.**
 

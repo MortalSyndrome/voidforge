@@ -2,6 +2,7 @@ use sysinfo::System;
 
 use crate::db;
 use crate::error::Result;
+use crate::models::BuildFlags;
 use crate::utils::path::data_dir;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub struct Settings {
     pub editor: String,
     pub confirm_dangerous: bool,
     pub check_installed: bool,
+    pub build_flags: BuildFlags,
 }
 
 impl Settings {
@@ -68,12 +70,16 @@ impl Settings {
         let check_installed = db::get_setting(conn, "check_installed")?
             .map(|value| value == "true")
             .unwrap_or(false);
+        let build_flags = db::get_setting(conn, "build_flags")?
+            .and_then(|value| serde_json::from_str::<BuildFlags>(&value).ok())
+            .unwrap_or_default();
         Ok(Self {
             theme,
             jobs,
             editor,
             confirm_dangerous,
             check_installed,
+            build_flags,
         })
     }
 
@@ -87,6 +93,11 @@ impl Settings {
             &self.confirm_dangerous.to_string(),
         )?;
         db::set_setting(conn, "check_installed", &self.check_installed.to_string())?;
+        db::set_setting(
+            conn,
+            "build_flags",
+            &serde_json::to_string(&self.build_flags)?,
+        )?;
         Ok(())
     }
 

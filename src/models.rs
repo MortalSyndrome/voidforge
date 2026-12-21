@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 #[derive(Clone, Debug)]
 pub struct HostInfo {
     pub os_pretty: String,
@@ -170,6 +172,116 @@ impl Finding {
     pub fn at_line(mut self, line: usize) -> Self {
         self.line = Some(line);
         self
+    }
+}
+
+/// Whether xbps-src should run the `check` target for a build.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CheckMode {
+    /// Do not pass `-Q`/`-K`.
+    #[default]
+    Off,
+    /// `-Q`: run the check stage for the target package only.
+    Target,
+    /// `-K`: run the check stage for the target and its dependencies.
+    Full,
+}
+
+impl CheckMode {
+    pub fn flag(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Target => Some("-Q"),
+            Self::Full => Some("-K"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Target => "-Q (target package)",
+            Self::Full => "-K (target + dependencies)",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "off" | "none" | "no" => Some(Self::Off),
+            "q" | "-q" | "target" | "on" => Some(Self::Target),
+            "k" | "-k" | "full" | "all" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
+/// Extra flags passed to `xbps-src` before the target. These mirror the
+/// official command-line switches: `-Q`, `-K`, `-f`, `-g`, `-o`, `-m`, `-a`,
+/// `-t` and `-r`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildFlags {
+    pub check: CheckMode,
+    /// `-f`: force running the target stage (configure/build/install/pkg).
+    pub force: bool,
+    /// `-g`: build `-dbg` packages with debugging symbols.
+    pub debug_pkgs: bool,
+    /// `-o <opt,~opt2,...>`: package build options.
+    pub options: String,
+    /// `-m <masterdir>`: use an alternate masterdir.
+    pub masterdir: String,
+    /// `-a <arch>`: cross-build for another architecture/word size.
+    pub cross: String,
+    /// `-t`: use a temporary masterdir for this run.
+    pub temp_masterdir: bool,
+    /// `-r <repo>`: build against an alternate repository.
+    pub alt_repo: String,
+}
+
+impl BuildFlags {
+    /// Arguments to insert before the xbps-src target.
+    pub fn args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(flag) = self.check.flag() {
+            args.push(flag.to_string());
+        }
+        if self.force {
+            args.push("-f".into());
+        }
+        if self.debug_pkgs {
+            args.push("-g".into());
+        }
+        if !self.options.trim().is_empty() {
+            args.push("-o".into());
+            args.push(self.options.trim().to_string());
+        }
+        if !self.masterdir.trim().is_empty() {
+            args.push("-m".into());
+            args.push(self.masterdir.trim().to_string());
+        }
+        if !self.cross.trim().is_empty() {
+            args.push("-a".into());
+            args.push(self.cross.trim().to_string());
+        }
+        if self.temp_masterdir {
+            args.push("-t".into());
+        }
+        if !self.alt_repo.trim().is_empty() {
+            args.push("-r".into());
+            args.push(self.alt_repo.trim().to_string());
+        }
+        args
+    }
+
+    pub fn describe(&self) -> String {
+        let args = self.args();
+        if args.is_empty() {
+            "none".to_string()
+        } else {
+            args.join(" ")
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
     }
 }
 

@@ -228,9 +228,38 @@ pub fn verify(workspace: &Path, info: &TemplateInfo) -> Vec<(Distfile, Option<St
         .collect()
 }
 
+/// SHA-256 of a file on disk.
+pub fn file_sha256(path: &Path) -> Result<String> {
+    sha256(path)
+}
+
+/// Hash a distfile already present in the workspace source cache. `contents`
+/// selects Void's `@checksum` mode (hash the decompressed archive contents).
+pub fn hash_distfile(
+    workspace: &Path,
+    info: &TemplateInfo,
+    index: usize,
+    contents: bool,
+) -> Result<String> {
+    let files = distfiles(info);
+    let item = files
+        .get(index)
+        .ok_or_else(|| invalid("distfile index is out of range"))?;
+    let filename = safe_filename(&item.filename)?;
+    let directory = safe_cache_dir(workspace, info)?;
+    let path = find_file(&directory, filename)
+        .ok_or_else(|| invalid(format!("downloaded distfile not found: {filename}")))?;
+    if contents {
+        archive_contents_sha256(&path, filename)
+            .ok_or_else(|| invalid(format!("could not hash archive contents: {filename}")))
+    } else {
+        sha256(&path)
+    }
+}
+
 /// Stream an extractor's stdout into SHA-256. Void's `@checksum` hashes the
 /// decompressed archive contents (the same pipeline as xbps-src's fetch hook).
-fn archive_contents_sha256(path: &Path, filename: &str) -> Option<String> {
+pub fn archive_contents_sha256(path: &Path, filename: &str) -> Option<String> {
     let lower = filename.to_ascii_lowercase();
     let mut command = if lower.ends_with(".zip") {
         let mut cmd = Command::new("unzip");

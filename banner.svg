@@ -53,7 +53,7 @@
     <text x="20" y="58" font-size="14" fill="#8b949e">$ cargo build --release</text>
     <text x="20" y="84" font-size="14" fill="#3fb950">Finished release profile</text>
     <text x="20" y="114" font-size="14" fill="#8b949e">$ voidforge --version</text>
-    <text x="20" y="140" font-size="14" fill="#7ee787">VoidForge 2.0.0</text>
+    <text x="20" y="140" font-size="14" fill="#7ee787">VoidForge 2.1.0</text>
     <rect x="20" y="154" width="10" height="16" fill="#3fb950"/>
   </g>
 </svg>
